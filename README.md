@@ -4,7 +4,7 @@
   <p><strong>把经历讲清楚，把下一场面试准备好。</strong></p>
   <p>一个简洁的 Windows 面试准备与个人知识工作台。</p>
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
-  <p><a href="https://github.com/Chenxxxxxx06/cheat-bluff/releases/latest"><strong>↓ 下载 Windows 版</strong></a>　·　<a href="#三步开始">使用指南</a>　·　<a href="https://github.com/Chenxxxxxx06/cheat-bluff/issues">反馈建议</a></p>
+  <p><a href="https://chenxxxxxx06.github.io/cheat-bluff/"><strong>官网宣传页</strong></a>　·　<a href="https://github.com/Chenxxxxxx06/cheat-bluff/releases/latest"><strong>↓ 下载 Windows 版</strong></a>　·　<a href="#三步开始">使用指南</a>　·　<a href="https://github.com/Chenxxxxxx06/cheat-bluff/issues">反馈建议</a></p>
 </div>
 
 <br />

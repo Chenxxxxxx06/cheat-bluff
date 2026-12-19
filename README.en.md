@@ -4,7 +4,7 @@
   <p><strong>Explain your work clearly. Prepare for your next interview.</strong></p>
   <p>A focused Windows workspace for interview preparation and personal knowledge.</p>
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
-  <p><a href="https://github.com/Chenxxxxxx06/cheat-bluff/releases/latest"><strong>↓ Download for Windows</strong></a>　·　<a href="#get-started-in-three-steps">Quick start</a>　·　<a href="https://github.com/Chenxxxxxx06/cheat-bluff/issues">Feedback</a></p>
+  <p><a href="https://chenxxxxxx06.github.io/cheat-bluff/"><strong>Website</strong></a>　·　<a href="https://github.com/Chenxxxxxx06/cheat-bluff/releases/latest"><strong>↓ Download for Windows</strong></a>　·　<a href="#get-started-in-three-steps">Quick start</a>　·　<a href="https://github.com/Chenxxxxxx06/cheat-bluff/issues">Feedback</a></p>
 </div>
 
 <br />

@@ -1,0 +1,1570 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cheat Bluff — Calm Local-First Interview Workspace for Windows</title>
+  <meta name="description" content="A calm Windows workspace for interview preparation, personal knowledge and low-latency realtime review. Local-first, capture-stealth, zero cloud account lock-in." />
+  <link rel="icon" type="image/png" href="./images/icon.png" />
+  <script>
+    (() => {
+      try {
+        const saved = localStorage.getItem("cb-theme");
+        const dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+      } catch {
+        document.documentElement.dataset.theme = "light";
+      }
+    })();
+  </script>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-soft: #f7f7f8;
+      --bg-elev: #ffffff;
+      --bg-nav: rgba(255, 255, 255, 0.78);
+      --bg-chip: rgba(15, 23, 42, 0.045);
+      --bg-chip-hover: rgba(15, 23, 42, 0.085);
+      --bg-code: #f3f4f6;
+      --text: #111318;
+      --text-secondary: #525866;
+      --text-tertiary: #7c8496;
+      --border: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --accent: #111318;
+      --accent-text: #ffffff;
+      --status-green: #15803d;
+      --status-green-bg: rgba(21, 128, 61, 0.09);
+      --status-blue: #1d4ed8;
+      --status-blue-bg: rgba(29, 78, 216, 0.08);
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 16px rgba(15, 23, 42, 0.04);
+      --shadow-lg: 0 1px 2px rgba(15, 23, 42, 0.04), 0 24px 64px -16px rgba(15, 23, 42, 0.14);
+      --radius-sm: 10px;
+      --radius-md: 16px;
+      --radius-lg: 22px;
+      --font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+      --mono: "SF Mono", "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+      color-scheme: light;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0b0c0e;
+      --bg-soft: #111317;
+      --bg-elev: #15181e;
+      --bg-nav: rgba(11, 12, 14, 0.78);
+      --bg-chip: rgba(255, 255, 255, 0.06);
+      --bg-chip-hover: rgba(255, 255, 255, 0.11);
+      --bg-code: #1b1f27;
+      --text: #f3f4f6;
+      --text-secondary: #a1a8b8;
+      --text-tertiary: #6e7687;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --accent: #f3f4f6;
+      --accent-text: #0b0c0e;
+      --status-green: #4ade80;
+      --status-green-bg: rgba(74, 222, 128, 0.12);
+      --status-blue: #60a5fa;
+      --status-blue-bg: rgba(96, 165, 250, 0.12);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.28);
+      --shadow-lg: 0 1px 2px rgba(0, 0, 0, 0.5), 0 28px 80px -20px rgba(0, 0, 0, 0.7);
+      color-scheme: dark;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 15px;
+      line-height: 1.65;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    button {
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Sticky Glass Nav */
+    .nav-wrap {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: var(--bg-nav);
+      backdrop-filter: saturate(180%) blur(18px);
+      -webkit-backdrop-filter: saturate(180%) blur(18px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 60px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+    }
+
+    .brand img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      display: block;
+      box-shadow: 0 0 0 1px var(--border);
+    }
+
+    .ver-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      background: var(--bg-chip);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 999px;
+      letter-spacing: 0;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+    }
+
+    .nav-links a { transition: color 0.15s ease; }
+    .nav-links a:hover { color: var(--text); }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .icon-btn {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: transparent;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .icon-btn:hover {
+      background: var(--bg-chip);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 84px 0 60px;
+      text-align: center;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero::before {
+      content: "";
+      position: absolute;
+      inset: -120px 50% auto;
+      width: 900px;
+      height: 440px;
+      transform: translateX(-50%);
+      background: radial-gradient(ellipse at center, rgba(120, 130, 160, 0.12), transparent 68%);
+      pointer-events: none;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 13px;
+      border-radius: 999px;
+      background: var(--bg-chip);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      margin-bottom: 24px;
+    }
+
+    .eyebrow-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--status-green);
+    }
+
+    h1 {
+      margin: 0 auto 20px;
+      max-width: 820px;
+      font-size: clamp(34px, 5.2vw, 56px);
+      line-height: 1.12;
+      letter-spacing: -0.035em;
+      font-weight: 700;
+    }
+
+    .hero-sub {
+      margin: 0 auto 32px;
+      max-width: 640px;
+      font-size: clamp(15.5px, 1.8vw, 18px);
+      line-height: 1.6;
+      color: var(--text-secondary);
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 48px;
+    }
+
+    .btn-primary {
+      height: 44px;
+      padding: 0 22px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      background: var(--accent);
+      color: var(--accent-text);
+      font-size: 14.5px;
+      font-weight: 550;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn-primary:hover { opacity: 0.9; transform: translateY(-1px); }
+
+    .btn-secondary {
+      height: 44px;
+      padding: 0 20px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elev);
+      color: var(--text);
+      font-size: 14.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .btn-secondary:hover { background: var(--bg-soft); }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--border);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      max-width: 880px;
+      margin: 0 auto;
+    }
+
+    .metric {
+      background: var(--bg-elev);
+      padding: 20px 16px;
+      text-align: center;
+    }
+
+    .metric-val {
+      font-size: 24px;
+      font-weight: 650;
+      letter-spacing: -0.025em;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+      margin-bottom: 4px;
+    }
+
+    .metric-label {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    /* Sections */
+    section {
+      padding: 76px 0;
+    }
+
+    section.soft {
+      background: var(--bg-soft);
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .section-head {
+      max-width: 640px;
+      margin: 0 auto 44px;
+      text-align: center;
+    }
+
+    .section-eyebrow {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-tertiary);
+      margin-bottom: 10px;
+    }
+
+    h2 {
+      margin: 0 0 12px;
+      font-size: clamp(26px, 3.2vw, 36px);
+      line-height: 1.2;
+      letter-spacing: -0.03em;
+      font-weight: 650;
+    }
+
+    .section-head p {
+      margin: 0;
+      color: var(--text-secondary);
+      font-size: 15.5px;
+    }
+
+    /* Interactive Overlay Demo */
+    .demo-shell {
+      max-width: 840px;
+      margin: 0 auto;
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-lg);
+      overflow: hidden;
+      transition: opacity 0.25s ease, border-style 0.2s ease, transform 0.2s ease;
+    }
+
+    .demo-shell.is-passive {
+      opacity: 0.78;
+      border-style: dashed;
+    }
+
+    .demo-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-soft);
+    }
+
+    .demo-bar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .stealth-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--status-green-bg);
+      color: var(--status-green);
+      font-weight: 550;
+      font-size: 11.5px;
+    }
+
+    .stealth-badge::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .demo-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .seg {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--bg-chip);
+      border: 1px solid var(--border);
+      gap: 2px;
+    }
+
+    .seg button {
+      border: 0;
+      background: transparent;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .seg button.active {
+      background: var(--accent);
+      color: var(--accent-text);
+    }
+
+    .mode-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .mode-btn:hover { color: var(--text); border-color: var(--border-strong); }
+
+    .demo-body {
+      padding: 24px;
+    }
+
+    .topic-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+
+    .topic-tab {
+      border: 1px solid var(--border);
+      background: transparent;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .topic-tab.active {
+      background: var(--bg-chip-hover);
+      color: var(--text);
+      border-color: var(--border-strong);
+      font-weight: 550;
+    }
+
+    .q-bubble {
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 13px 16px;
+      margin-bottom: 14px;
+    }
+
+    .q-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--text-tertiary);
+      margin-bottom: 4px;
+    }
+
+    .q-text {
+      font-size: 14.5px;
+      font-weight: 550;
+      color: var(--text);
+    }
+
+    .a-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      background: var(--bg-elev);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .a-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+      font-size: 12px;
+    }
+
+    .a-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--status-blue-bg);
+      color: var(--status-blue);
+      font-weight: 550;
+    }
+
+    .a-timing {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--text-tertiary);
+    }
+
+    .a-content {
+      font-size: 14.5px;
+      line-height: 1.72;
+      color: var(--text);
+      white-space: pre-line;
+    }
+
+    .a-extra {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 14px;
+      line-height: 1.68;
+      color: var(--text-secondary);
+    }
+
+    .a-extra strong { color: var(--text); font-weight: 600; }
+
+    .a-footer {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .deep-btn {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-chip);
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--text);
+      transition: background 0.15s ease;
+    }
+
+    .deep-btn:hover:not(:disabled) { background: var(--bg-chip-hover); }
+    .deep-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .fu-label {
+      font-size: 12px;
+      color: var(--text-tertiary);
+      margin-left: 4px;
+    }
+
+    .fu-chip {
+      border: 0;
+      background: transparent;
+      padding: 3px 6px;
+      border-radius: 6px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .fu-chip:hover:not(:disabled) {
+      background: var(--bg-chip);
+      color: var(--text);
+    }
+    .fu-chip:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .demo-caption {
+      text-align: center;
+      font-size: 12.5px;
+      color: var(--text-tertiary);
+      margin-top: 14px;
+    }
+
+    /* Screenshots */
+    .shot-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 24px;
+    }
+
+    .shot-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .shot-chrome {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-soft);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--border-strong);
+    }
+
+    .shot-title {
+      margin-left: 8px;
+      font-weight: 500;
+    }
+
+    .shot-card img {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 10;
+      object-fit: cover;
+      object-position: top center;
+    }
+
+    /* Bento Grid */
+    .bento {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .bento-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 24px;
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+
+    .bento-card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-2px);
+    }
+
+    .bento-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--bg-chip);
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 16px;
+      color: var(--text);
+    }
+
+    .bento-card h3 {
+      margin: 0 0 8px;
+      font-size: 15.5px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .bento-card p {
+      margin: 0;
+      font-size: 13.8px;
+      line-height: 1.6;
+      color: var(--text-secondary);
+    }
+
+    /* Steps & Download */
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 28px;
+    }
+
+    .step {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 22px;
+    }
+
+    .step-num {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-tertiary);
+      margin-bottom: 8px;
+    }
+
+    .step h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .step p {
+      margin: 0;
+      font-size: 13.8px;
+      color: var(--text-secondary);
+    }
+
+    .dl-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      padding: 28px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .dl-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    .dl-top h3 {
+      margin: 0 0 4px;
+      font-size: 20px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+
+    .dl-meta {
+      font-size: 13.5px;
+      color: var(--text-secondary);
+    }
+
+    .sha-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+      overflow-x: auto;
+    }
+
+    .sha-box code {
+      white-space: nowrap;
+      user-select: all;
+    }
+
+    .copy-btn {
+      flex-shrink: 0;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elev);
+      border-radius: 7px;
+      padding: 4px 10px;
+      font-family: var(--font);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text);
+    }
+
+    .copy-btn:hover { background: var(--bg-soft); }
+
+    .dl-note {
+      margin: 14px 0 0;
+      font-size: 12.8px;
+      color: var(--text-tertiary);
+    }
+
+    /* Companion Card */
+    .companion {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      margin-top: 20px;
+      padding: 22px 26px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg-soft);
+    }
+
+    .companion h3 {
+      margin: 0 0 4px;
+      font-size: 15.5px;
+      font-weight: 600;
+    }
+
+    .companion p {
+      margin: 0;
+      font-size: 13.8px;
+      color: var(--text-secondary);
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      font-size: 13px;
+      color: var(--text-tertiary);
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+    }
+
+    .footer-links a:hover { color: var(--text); }
+
+    @media (max-width: 900px) {
+      .nav-links { display: none; }
+      .bento { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .shot-grid, .steps { grid-template-columns: 1fr; }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 560px) {
+      .bento { grid-template-columns: 1fr; }
+      .hero { padding: 56px 0 44px; }
+      section { padding: 56px 0; }
+      .demo-body { padding: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="nav-wrap">
+    <div class="container nav">
+      <a class="brand" href="#top">
+        <img src="./images/icon.png" alt="Cheat Bluff" />
+        <span>Cheat Bluff</span>
+        <span class="ver-pill">v0.8.0</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#demo" data-i18n="nav_demo">实时演示</a>
+        <a href="#preview" data-i18n="nav_preview">界面预览</a>
+        <a href="#features" data-i18n="nav_features">核心特性</a>
+        <a href="#download" data-i18n="nav_download">下载与校验</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="icon-btn" id="langBtn" type="button" aria-label="Switch language">EN</button>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg id="themeIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/Chenxxxxxx06/cheat-bluff" target="_blank" rel="noreferrer">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow">
+          <span class="eyebrow-dot" aria-hidden="true"></span>
+          <span data-i18n="hero_eyebrow">Windows 10 / 11 x64 · 本地优先 · 空白安全启动</span>
+        </div>
+        <h1 data-i18n="hero_title">把经历讲清楚，<br />把下一场面试准备好。</h1>
+        <p class="hero-sub" data-i18n="hero_sub">
+          专为 Windows 打造的极简面试准备与个人知识工作台。所有资料、密钥与面试记录仅加密留存本机，兼具系统级防共享隐身与全双工实时口述辅助。
+        </p>
+        <div class="cta-row">
+          <a class="btn-primary" href="https://github.com/Chenxxxxxx06/cheat-bluff/releases/download/v0.8.0/Cheat-Bluff-Setup-0.8.0-x64.exe">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span data-i18n="cta_download">下载 Windows 安装包 (v0.8.0)</span>
+          </a>
+          <a class="btn-secondary" href="https://github.com/Chenxxxxxx06/cheat-bluff/releases/latest" target="_blank" rel="noreferrer" data-i18n="cta_releases">查看发布说明</a>
+        </div>
+        <div class="metrics">
+          <div class="metric">
+            <div class="metric-val">160ms</div>
+            <div class="metric-label" data-i18n="m1">端侧 PCM 抢跑判停</div>
+          </div>
+          <div class="metric">
+            <div class="metric-val">WDA</div>
+            <div class="metric-label" data-i18n="m2">系统级防捕获隐身</div>
+          </div>
+          <div class="metric">
+            <div class="metric-val">DPAPI</div>
+            <div class="metric-label" data-i18n="m3">本机硬件级密钥加密</div>
+          </div>
+          <div class="metric">
+            <div class="metric-val">0</div>
+            <div class="metric-label" data-i18n="m4">云端账号绑定与遥测</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="soft" id="demo">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-eyebrow" data-i18n="demo_eyebrow">Interactive Preview</div>
+          <h2 data-i18n="demo_title">实时悬浮窗体验预览</h2>
+          <p data-i18n="demo_sub">切换速答 / 标准 / 深挖档位、点击「继续深挖」或下方预判追问槽，体验无废话、像真人口述一样的回答节奏。（纯合成示例数据）</p>
+        </div>
+
+        <div class="demo-shell" id="demoShell">
+          <div class="demo-bar">
+            <div class="demo-bar-left">
+              <span class="stealth-badge" data-i18n="badge_stealth">防共享隐身 · 已开启</span>
+              <span id="interactionLabel">交互模式</span>
+            </div>
+            <div class="demo-controls">
+              <div class="seg" role="group" aria-label="Answer length">
+                <button type="button" data-len="quick" class="len-btn">速答 Alt+1</button>
+                <button type="button" data-len="standard" class="len-btn active">标准 Alt+2</button>
+                <button type="button" data-len="deep" class="len-btn">深挖 Alt+3</button>
+              </div>
+              <button type="button" class="mode-btn" id="togglePassiveBtn">穿透切换 Ctrl+Alt+I</button>
+            </div>
+          </div>
+          <div class="demo-body">
+            <div class="topic-tabs">
+              <button type="button" class="topic-tab active" data-topic="atlas" data-i18n="tab_atlas">项目深挖 · AtlasAgent</button>
+              <button type="button" class="topic-tab" data-topic="redis" data-i18n="tab_redis">通用八股 · Redis 持久化</button>
+            </div>
+
+            <div class="q-bubble">
+              <div class="q-meta">
+                <span data-i18n="q_speaker">面试官声道（右声道）· 已端侧判停</span>
+                <span id="qSource">示例场景 · AtlasAgent</span>
+              </div>
+              <div class="q-text" id="qText"></div>
+            </div>
+
+            <div class="a-card">
+              <div class="a-head">
+                <span class="a-badge" id="aBadge">快速提示 · 已核验</span>
+                <span class="a-timing" id="aTiming">standard · 0ms 热槽就绪</span>
+              </div>
+              <div class="a-content" id="aContent"></div>
+              <div class="a-extra" id="aExtra" hidden></div>
+              <div class="a-footer">
+                <button type="button" class="deep-btn" id="deepDiveBtn">继续深挖 Alt+D</button>
+                <span class="fu-label" id="fuLabel">下一击预判：</span>
+                <div id="fuList" style="display:inline-flex;flex-wrap:wrap;gap:4px;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="demo-caption" data-i18n="demo_caption">点击任意「下一击预判」词条即可模拟追问链内存热槽瞬时切换；切换穿透模式后卡片进入只读防误触态。</div>
+      </div>
+    </section>
+
+    <section id="preview">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-eyebrow" data-i18n="preview_eyebrow">Workspace</div>
+          <h2 data-i18n="preview_title">安静、克制、专注当下</h2>
+          <p data-i18n="preview_sub">主工作台与实时悬浮窗保持统一的设计语言，随系统深浅主题切换，左右分栏自由拖拽。</p>
+        </div>
+        <div class="shot-grid">
+          <figure class="shot-card" style="margin:0;">
+            <div class="shot-chrome">
+              <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+              <span class="shot-title" data-i18n="shot1_title">工作台首页 · 空白公开档案</span>
+            </div>
+            <img src="./images/home.png" alt="Cheat Bluff home workspace" loading="lazy" />
+          </figure>
+          <figure class="shot-card" style="margin:0;">
+            <div class="shot-chrome">
+              <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+              <span class="shot-title" data-i18n="shot2_title">分组模型连接设置 · 深色模式</span>
+            </div>
+            <img src="./images/settings-dark.jpg" alt="Cheat Bluff dark model connection settings" loading="lazy" />
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="soft" id="features">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-eyebrow" data-i18n="feat_eyebrow">Architecture</div>
+          <h2 data-i18n="feat_title">六项核心能力，围绕实战打磨</h2>
+          <p data-i18n="feat_sub">从防共享隐私保护到毫秒级语音判停，每项能力均面向真实桌面环境设计。</p>
+        </div>
+        <div class="bento">
+          <div class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+              </svg>
+            </div>
+            <h3 data-i18n="f1_t">全窗口防共享隐身</h3>
+            <p data-i18n="f1_d">主窗口与实时悬浮窗默认开启 Windows 原生 WDA_EXCLUDEFROMCAPTURE 保护；本机清晰可见，共享屏幕与录屏中隐藏，Ctrl+Alt+I 一键切换穿透与交互。</p>
+          </div>
+          <div class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                <line x1="12" y1="19" x2="12" y2="23"></line>
+              </svg>
+            </div>
+            <h3 data-i18n="f2_t">全双工边听边答</h3>
+            <p data-i18n="f2_d">面试官说话期间实时提取语义轨迹与知识库提示，结合 160ms 本地 PCM 端侧抢跑判停及双声道外放漏音/回声抑制，减少等待间隙。</p>
+          </div>
+          <div class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+                <polyline points="2 17 12 22 22 17"></polyline>
+                <polyline points="2 12 12 17 22 12"></polyline>
+              </svg>
+            </div>
+            <h3 data-i18n="f3_t">三档口述与一键深挖</h3>
+            <p data-i18n="f3_d">Alt+1/2/3 秒切速答、标准、深挖档位；Alt+D 或卡片底部「继续深挖」展开底层细节，配合追问链热缓存与防复读推进，避免机械重复。</p>
+          </div>
+          <div class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+            </div>
+            <h3 data-i18n="f4_t">双引擎本地知识库</h3>
+            <p data-i18n="f4_d">BM25 与多向量混合检索，支持导入 PDF、DOCX、代码目录与笔记；卡片保留原文行号依据，严格区分本人负责模块与参考资料。</p>
+          </div>
+          <div class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+                <line x1="8" y1="21" x2="16" y2="21"></line>
+                <line x1="12" y1="17" x2="12" y2="21"></line>
+              </svg>
+            </div>
+            <h3 data-i18n="f5_t">离线 PaddleOCR 预读</h3>
+            <p data-i18n="f5_d">安装包内置离线 OCR 运行时与模型，后台帧差分静默识别屏幕题面与扫描件，无需上传敏感截图到第三方视觉服务。</p>
+          </div>
+          <div class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+              </svg>
+            </div>
+            <h3 data-i18n="f6_t">空白启动与原子存储</h3>
+            <p data-i18n="f6_d">出厂不含任何作者资料、账号或密钥，独立保存于 %APPDATA%/CheatBluff/；设置、预算与索引采用 writeFileAtomic 原子写入与 DPAPI 加密。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="download">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-eyebrow" data-i18n="dl_eyebrow">Get Started</div>
+          <h2 data-i18n="dl_title">三步开始使用 v0.8.0</h2>
+          <p data-i18n="dl_sub">无需配置 Node.js 或 Python 环境，下载安装后即可用自己的资料与模型开始练习。</p>
+        </div>
+
+        <div class="steps">
+          <div class="step">
+            <div class="step-num">01</div>
+            <h3 data-i18n="s1_t">下载并安装</h3>
+            <p data-i18n="s1_d">获取下方 Windows x64 安装包（已内置音频组件与本地离线 OCR 运行时），双击完成安装。</p>
+          </div>
+          <div class="step">
+            <div class="step-num">02</div>
+            <h3 data-i18n="s2_t">导入自己的资料</h3>
+            <p data-i18n="s2_d">打开「个人资料与知识库」，导入简历、项目笔记、论文或代码，核对卡片后投入练习。</p>
+          </div>
+          <div class="step">
+            <div class="step-num">03</div>
+            <h3 data-i18n="s3_t">配置模型并开始</h3>
+            <p data-i18n="s3_d">在「AI 与本地数据」填写自己的 API 服务与密钥，可为速答档指定轻量低延迟模型。</p>
+          </div>
+        </div>
+
+        <div class="dl-card">
+          <div class="dl-top">
+            <div>
+              <h3>Cheat-Bluff-Setup-0.8.0-x64.exe</h3>
+              <div class="dl-meta" data-i18n="dl_meta">Windows 10 / 11 x64 · 299.89 MB · 内置离线 PaddleOCR 与音频组件 · 83/83 公开测试通过</div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;">
+              <a class="btn-primary" href="https://github.com/Chenxxxxxx06/cheat-bluff/releases/download/v0.8.0/Cheat-Bluff-Setup-0.8.0-x64.exe" data-i18n="dl_exe">立即下载安装包</a>
+              <a class="btn-secondary" href="https://github.com/Chenxxxxxx06/cheat-bluff/releases/download/v0.8.0/SHA256SUMS.txt" data-i18n="dl_sum">SHA256SUMS.txt</a>
+            </div>
+          </div>
+          <div class="sha-box">
+            <code id="shaValue">43445e23ec805fd4de718277e111660dce4842da70131cc378c99ddb88543300</code>
+            <button type="button" class="copy-btn" id="copyShaBtn" data-i18n="copy_sha">复制 SHA-256</button>
+          </div>
+          <p class="dl-note" data-i18n="dl_note">提示：安装包暂未进行受信任代码签名，Windows 首次运行可能提示“未知发布者”。请仅从本仓库 Releases 下载并核对上述 SHA-256 校验值。</p>
+        </div>
+
+        <div class="companion">
+          <div>
+            <h3 data-i18n="comp_t">配套项目：个人中文简历 LaTeX 模板</h3>
+            <p data-i18n="comp_d">支持中文排版、项目条目、可点击链接与 logo 插槽，编译 PDF 后即可直接导入 Cheat Bluff。</p>
+          </div>
+          <a class="btn-secondary" href="https://github.com/Chenxxxxxx06/chinese-resume-latex" target="_blank" rel="noreferrer" data-i18n="comp_btn">前往简历模板仓库</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>Made by <strong>undestand</strong> · Cheat Bluff v0.8.0</div>
+      <div class="footer-links">
+        <a href="https://github.com/Chenxxxxxx06/cheat-bluff" target="_blank" rel="noreferrer">GitHub</a>
+        <a href="https://github.com/Chenxxxxxx06/cheat-bluff/blob/main/docs/releases/v0.8.0.md" target="_blank" rel="noreferrer" data-i18n="foot_rel">发布说明</a>
+        <a href="https://github.com/Chenxxxxxx06/cheat-bluff/blob/main/docs/SOURCE_PROVENANCE.md" target="_blank" rel="noreferrer" data-i18n="foot_prov">来源与许可</a>
+        <a href="https://github.com/Chenxxxxxx06/cheat-bluff/issues" target="_blank" rel="noreferrer">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      const I18N = {
+        zh: {
+          nav_demo: "实时演示",
+          nav_preview: "界面预览",
+          nav_features: "核心特性",
+          nav_download: "下载与校验",
+          hero_eyebrow: "Windows 10 / 11 x64 · 本地优先 · 空白安全启动",
+          hero_title: "把经历讲清楚，<br />把下一场面试准备好。",
+          hero_sub: "专为 Windows 打造的极简面试准备与个人知识工作台。所有资料、密钥与面试记录仅加密留存本机，兼具系统级防共享隐身与全双工实时口述辅助。",
+          cta_download: "下载 Windows 安装包 (v0.8.0)",
+          cta_releases: "查看发布说明",
+          m1: "端侧 PCM 抢跑判停",
+          m2: "系统级防捕获隐身",
+          m3: "本机硬件级密钥加密",
+          m4: "云端账号绑定与遥测",
+          demo_eyebrow: "Interactive Preview",
+          demo_title: "实时悬浮窗体验预览",
+          demo_sub: "切换速答 / 标准 / 深挖档位、点击「继续深挖」或下方预判追问槽，体验无废话、像真人口述一样的回答节奏。（纯合成示例数据）",
+          badge_stealth: "防共享隐身 · 已开启",
+          tab_atlas: "项目深挖 · AtlasAgent",
+          tab_redis: "通用八股 · Redis 持久化",
+          q_speaker: "面试官声道（右声道）· 已端侧判停",
+          demo_caption: "点击任意「下一击预判」词条即可模拟追问链内存热槽瞬时切换；切换穿透模式后卡片进入只读防误触态。",
+          preview_eyebrow: "Workspace",
+          preview_title: "安静、克制、专注当下",
+          preview_sub: "主工作台与实时悬浮窗保持统一的设计语言，随系统深浅主题切换，左右分栏自由拖拽。",
+          shot1_title: "工作台首页 · 空白公开档案",
+          shot2_title: "分组模型连接设置 · 深色模式",
+          feat_eyebrow: "Architecture",
+          feat_title: "六项核心能力，围绕实战打磨",
+          feat_sub: "从防共享隐私保护到毫秒级语音判停，每项能力均面向真实桌面环境设计。",
+          f1_t: "全窗口防共享隐身",
+          f1_d: "主窗口与实时悬浮窗默认开启 Windows 原生 WDA_EXCLUDEFROMCAPTURE 保护；本机清晰可见，共享屏幕与录屏中隐藏，Ctrl+Alt+I 一键切换穿透与交互。",
+          f2_t: "全双工边听边答",
+          f2_d: "面试官说话期间实时提取语义轨迹与知识库提示，结合 160ms 本地 PCM 端侧抢跑判停及双声道外放漏音/回声抑制，减少等待间隙。",
+          f3_t: "三档口述与一键深挖",
+          f3_d: "Alt+1/2/3 秒切速答、标准、深挖档位；Alt+D 或卡片底部「继续深挖」展开底层细节，配合追问链热缓存与防复读推进，避免机械重复。",
+          f4_t: "双引擎本地知识库",
+          f4_d: "BM25 与多向量混合检索，支持导入 PDF、DOCX、代码目录与笔记；卡片保留原文行号依据，严格区分本人负责模块与参考资料。",
+          f5_t: "离线 PaddleOCR 预读",
+          f5_d: "安装包内置离线 OCR 运行时与模型，后台帧差分静默识别屏幕题面与扫描件，无需上传敏感截图到第三方视觉服务。",
+          f6_t: "空白启动与原子存储",
+          f6_d: "出厂不含任何作者资料、账号或密钥，独立保存于 %APPDATA%/CheatBluff/；设置、预算与索引采用 writeFileAtomic 原子写入与 DPAPI 加密。",
+          dl_eyebrow: "Get Started",
+          dl_title: "三步开始使用 v0.8.0",
+          dl_sub: "无需配置 Node.js 或 Python 环境，下载安装后即可用自己的资料与模型开始练习。",
+          s1_t: "下载并安装",
+          s1_d: "获取下方 Windows x64 安装包（已内置音频组件与本地离线 OCR 运行时），双击完成安装。",
+          s2_t: "导入自己的资料",
+          s2_d: "打开「个人资料与知识库」，导入简历、项目笔记、论文或代码，核对卡片后投入练习。",
+          s3_t: "配置模型并开始",
+          s3_d: "在「AI 与本地数据」填写自己的 API 服务与密钥，可为速答档指定轻量低延迟模型。",
+          dl_meta: "Windows 10 / 11 x64 · 299.89 MB · 内置离线 PaddleOCR 与音频组件 · 83/83 公开测试通过",
+          dl_exe: "立即下载安装包",
+          dl_sum: "SHA256SUMS.txt",
+          copy_sha: "复制 SHA-256",
+          copied_sha: "已复制",
+          dl_note: "提示：安装包暂未进行受信任代码签名，Windows 首次运行可能提示“未知发布者”。请仅从本仓库 Releases 下载并核对上述 SHA-256 校验值。",
+          comp_t: "配套项目：个人中文简历 LaTeX 模板",
+          comp_d: "支持中文排版、项目条目、可点击链接与 logo 插槽，编译 PDF 后即可直接导入 Cheat Bluff。",
+          comp_btn: "前往简历模板仓库",
+          foot_rel: "发布说明",
+          foot_prov: "来源与许可",
+          int_on: "交互模式",
+          int_off: "穿透只读模式",
+          deep_btn: "继续深挖 Alt+D",
+          deep_done: "已展开深挖",
+          fu_label: "下一击预判：",
+          badge_ready: "快速提示 · 已核验",
+          badge_hot: "追问热槽 · 0ms 命中",
+          extra_prefix: "深挖补充（不复读前文）："
+        },
+        en: {
+          nav_demo: "Live Demo",
+          nav_preview: "Preview",
+          nav_features: "Features",
+          nav_download: "Download",
+          hero_eyebrow: "Windows 10 / 11 x64 · Local-First · Clean Empty Start",
+          hero_title: "Explain your work clearly.<br />Prepare for your next interview.",
+          hero_sub: "A calm Windows workspace for interview preparation and personal knowledge. Encrypted locally with capture stealth and full-duplex realtime assistance — zero account lock-in.",
+          cta_download: "Download for Windows (v0.8.0)",
+          cta_releases: "Release Notes",
+          m1: "Local PCM Early Endpoint",
+          m2: "Capture Stealth Affinity",
+          m3: "Local Credential Encryption",
+          m4: "Cloud Accounts or Telemetry",
+          demo_eyebrow: "Interactive Preview",
+          demo_title: "Interactive Overlay HUD Preview",
+          demo_sub: "Switch quick / standard / deep modes, trigger one-click deep dive, or click pre-staged follow-up hot slots. (Purely synthetic examples.)",
+          badge_stealth: "Capture Stealth · Active",
+          tab_atlas: "Project Deep Dive · AtlasAgent",
+          tab_redis: "Core Fundamentals · Redis Persistence",
+          q_speaker: "Interviewer Channel (Right) · Endpointed Locally",
+          demo_caption: "Click any predicted follow-up chip to simulate an instant 0ms hot-cache hit; toggle click-through mode to lock read-only stealth.",
+          preview_eyebrow: "Workspace",
+          preview_title: "Calm, restrained, focused.",
+          preview_sub: "Unified Apple / Fluent visual grammar across main workspace and overlay, following system light and dark themes.",
+          shot1_title: "Home workspace · empty public profile",
+          shot2_title: "Grouped model settings · dark mode",
+          feat_eyebrow: "Architecture",
+          feat_title: "Six focused capabilities built for real sessions",
+          feat_sub: "From capture stealth to sub-second endpointing, engineered for real Windows desktops.",
+          f1_t: "Full-Window Capture Stealth",
+          f1_d: "Windows WDA_EXCLUDEFROMCAPTURE is enabled by default on both main window and overlay. Clear on your screen, hidden from capture, with Ctrl+Alt+I click-through toggle.",
+          f2_t: "Full-Duplex Speculative Pipeline",
+          f2_d: "Tracks live semantic trajectories while the interviewer speaks, pairing 160ms local PCM endpointing with dual-channel bleed and echo suppression.",
+          f3_t: "Three Modes & One-Click Deep Dive",
+          f3_d: "Alt+1/2/3 switches quick / standard / deep. Alt+D or the footer button expands deeper details without repeating previously spoken paragraphs.",
+          f4_t: "Dual-Engine Hybrid Knowledge",
+          f4_d: "BM25 + multi-vector retrieval for PDF, DOCX, code folders, and notes. Keeps line-level evidence and separates personal work from reference material.",
+          f5_t: "Offline PaddleOCR Pre-Reading",
+          f5_d: "Bundled offline OCR runtime and models silently read screen coding prompts and scanned PDFs locally without uploading screenshots.",
+          f6_t: "Empty Start & Atomic Storage",
+          f6_d: "Zero bundled user data or secrets. Stored under %APPDATA%/CheatBluff/ with DPAPI encryption and Windows-safe writeFileAtomic persistence.",
+          dl_eyebrow: "Get Started",
+          dl_title: "Up and running in three steps",
+          dl_sub: "No Node.js or Python installation required. Bring your own materials and model key.",
+          s1_t: "Download & Install",
+          s1_d: "Grab the Windows x64 installer below (audio sidecar and offline OCR included) and run setup.",
+          s2_t: "Import Your Materials",
+          s2_d: "Open Personal Library, import your resume, notes, papers or code, and verify generated cards.",
+          s3_t: "Connect Your Model",
+          s3_d: "Configure your own API endpoint and key in AI & Local Data, optionally assigning a fast model for quick mode.",
+          dl_meta: "Windows 10 / 11 x64 · 299.89 MB · Bundled offline PaddleOCR & audio sidecar · 83/83 public tests passed",
+          dl_exe: "Download Installer",
+          dl_sum: "SHA256SUMS.txt",
+          copy_sha: "Copy SHA-256",
+          copied_sha: "Copied",
+          dl_note: "Note: The installer is unsigned, so Windows may show 'Unknown publisher.' Download only from Releases and verify the SHA-256 checksum above.",
+          comp_t: "Companion Project: Chinese LaTeX Resume Template",
+          comp_d: "Clean Chinese typography, project entries, clickable links, and logo slots ready to compile and import into Cheat Bluff.",
+          comp_btn: "Open Resume Template",
+          foot_rel: "Release Notes",
+          foot_prov: "Provenance",
+          int_on: "Interactive",
+          int_off: "Click-through",
+          deep_btn: "Deep Dive Alt+D",
+          deep_done: "Deep Dive Shown",
+          fu_label: "Next follow-up: ",
+          badge_ready: "Fast Cue · Verified",
+          badge_hot: "Hot Slot · 0ms Hit",
+          extra_prefix: "Deep-dive continuation (non-repeating): "
+        }
+      };
+
+      const DEMO = {
+        atlas: {
+          source: { zh: "示例场景 · AtlasAgent（合成数据）", en: "Synthetic · AtlasAgent" },
+          question: {
+            zh: "AtlasAgent 里如果下游检索工具超时卡住了，你们怎么做隔离和降级？",
+            en: "In AtlasAgent, how do you isolate and degrade when a downstream retrieval tool times out?"
+          },
+          answers: {
+            quick: {
+              zh: "下游工具超过 400ms 就触发舱壁隔离，直接回退本地快照并记下幂等序号，等恢复后补发，不会拖垮主流程。",
+              en: "Anything over 400ms trips bulkhead isolation, falls back to a local snapshot with an idempotent cursor, and replays once healthy."
+            },
+            standard: {
+              zh: "核心思路是把慢工具关进独立并发槽，防止线程池被拖死。\n当下游检索超过 400ms 或窗口失败率越线时，直接切到本地只读快照先给结论，同时把任务游标持久化；等探针确认恢复后再按幂等键增量补发。",
+              en: "We confine slow tools to isolated concurrency pools so they cannot exhaust the main executor.\nPast 400ms or an error-rate threshold, requests fall back to read-only local snapshots while persisting cursors for idempotent replay after recovery."
+            },
+            deep: {
+              zh: "核心思路是把慢工具关进独立并发槽，防止线程池被拖死。\n当下游检索超过 400ms 或窗口失败率越线时，直接切到本地只读快照先给结论，同时把任务游标持久化；等探针确认恢复后再按幂等键增量补发。\n底层用环形滑动窗口统计近 20 次调用的 P95 与错误占比，半开态只放行单请求指数退避探针，连续 3 次健康才摘除隔离标记。",
+              en: "We confine slow tools to isolated concurrency pools so they cannot exhaust the main executor.\nPast 400ms or an error-rate threshold, requests fall back to read-only local snapshots while persisting cursors for idempotent replay after recovery.\nA ring sliding window tracks P95 and failure ratio across the last 20 calls; half-open probing sends a single exponentially backed-off request and clears isolation only after 3 consecutive successes."
+            }
+          },
+          deepExtra: {
+            zh: "半开探测期会对写入类工具强制走幂等去重表，并限制单轮补发批大小，避免下游刚恢复就被积压流量二次打挂。",
+            en: "During half-open recovery, mutating tools pass through an idempotency dedup table with bounded replay batches so backlog traffic cannot re-trip the downstream service."
+          },
+          followUps: [
+            {
+              chip: { zh: "半开探针怎么防二次雪崩？", en: "Preventing retry storms?" },
+              q: { zh: "下游刚恢复时，半开探针和补发流量怎么避免把服务再打挂？", en: "How do half-open probes and replays avoid knocking over a recovering service?" },
+              a: {
+                zh: "靠两道闸门：一是半开期全局只放行单个探针请求，探测期间其他调用继续走本地快照；二是恢复后采用令牌桶限速 + 指数抖动退避逐批补发。",
+                en: "Two gates: a single global probe request while everyone else stays on snapshot fallback, followed by token-bucket rate limiting with jittered backoff for backlog replay."
+              }
+            },
+            {
+              chip: { zh: "幂等游标怎么防重复执行？", en: "Idempotent cursor design?" },
+              q: { zh: "任务补发时怎么保证不会重复执行有副作用的步骤？", en: "How do you prevent duplicate execution of side-effecting steps during replay?" },
+              a: {
+                zh: "每个子任务提交前先生成确定性的 (run_id, step_seq) 唯一键落库，重试侧先查状态机终态；只有未落终态的节点才会真正触发执行。",
+                en: "Each step persists a deterministic (run_id, step_seq) unique key before invocation; replay checks the state machine and executes only non-terminal steps."
+              }
+            }
+          ]
+        },
+        redis: {
+          source: { zh: "通用技术八股 · Redis", en: "Core CS · Redis" },
+          question: {
+            zh: "Redis 的 RDB 和 AOF 有什么区别？生产里混合持久化怎么配合？",
+            en: "How do Redis RDB and AOF differ, and how does hybrid persistence combine them?"
+          },
+          answers: {
+            quick: {
+              zh: "RDB 是定时二进制快照，体积小恢复快但可能丢分钟级数据；AOF 记每条写命令，安全但体积大回放慢。混合持久化先写 RDB 全量头，再追加增量 AOF。",
+              en: "RDB takes compact binary snapshots (fast recovery, larger RPO); AOF logs writes (safer, slower replay). Hybrid mode writes an RDB preamble plus incremental AOF tail."
+            },
+            standard: {
+              zh: "本质上是恢复速度和数据丢失窗口之间的权衡。\nRDB 用 fork 子进程做写时复制快照，重启加载快但两次快照间有丢失风险；AOF 按秒刷盘（everysec）最多丢约 1 秒数据。生产开启 aof-use-rdb-preamble 后，rewrite 时直接把全量数据写成 RDB 头部，尾部只留增量 AOF，兼顾恢复速度和安全性。",
+              en: "It is a classic tradeoff between restart speed and data-loss window.\nRDB forks a copy-on-write snapshot for fast reloads but risks losing minutes of writes; AOF with everysec caps loss to ~1s. Enabling aof-use-rdb-preamble writes an RDB snapshot header followed by incremental AOF commands on rewrite."
+            },
+            deep: {
+              zh: "本质上是恢复速度和数据丢失窗口之间的权衡。\nRDB 用 fork 子进程做写时复制快照，重启加载快但两次快照间有丢失风险；AOF 按秒刷盘（everysec）最多丢约 1 秒数据。生产开启 aof-use-rdb-preamble 后，rewrite 时直接把全量数据写成 RDB 头部，尾部只留增量 AOF，兼顾恢复速度和安全性。\n线上真正的坑是 fork 阻塞和 COW 内存翻倍：大实例要控单节点内存上限、关透明大页（THP），并留意 fsync 阻塞主线程时的磁盘 IO 抖动。",
+              en: "It is a classic tradeoff between restart speed and data-loss window.\nRDB forks a copy-on-write snapshot for fast reloads but risks losing minutes of writes; AOF with everysec caps loss to ~1s. Enabling aof-use-rdb-preamble writes an RDB snapshot header followed by incremental AOF commands on rewrite.\nIn production, watch fork latency and COW memory amplification: cap per-instance memory, disable Transparent Huge Pages (THP), and monitor disk IO spikes during fsync."
+            }
+          },
+          deepExtra: {
+            zh: "补充一个常见误区：开启 everysec 并非绝对只丢 1 秒——如果磁盘卡顿导致后台 fsync 超过 2 秒，主线程 write() 会被拖住，此时需要结合监控和主从切流兜底。",
+            en: "Common gotcha: everysec is not strictly bounded to 1s under stalled disk IO — once background fsync exceeds 2s, main-thread writes block, requiring IO monitoring and failover."
+          },
+          followUps: [
+            {
+              chip: { zh: "为什么大实例 fork 会卡顿？", en: "Why does fork stall?" },
+              q: { zh: "Redis 内存很大时，执行 bgsave 的 fork 为什么可能卡住主线程？", en: "Why can bgsave fork stall the main thread on large Redis instances?" },
+              a: {
+                zh: "fork 不拷贝物理内存页，但要完整拷贝页表。内存几十 GB 时页表体积很大，主线程会短暂停顿等待内核完成页表复制；同时写放大触发 COW 还会推高内存。",
+                en: "fork skips copying physical pages yet must duplicate page tables. Multi-GB instances have large page tables that pause the event loop briefly, and write traffic triggers COW memory spikes."
+              }
+            },
+            {
+              chip: { zh: "AOF rewrite 期间新写入去哪？", en: "Writes during AOF rewrite?" },
+              q: { zh: "AOF 重写期间来的新写命令怎么避免丢失？", en: "How are concurrent writes preserved during AOF rewrite?" },
+              a: {
+                zh: "Redis 在 Redis 7 改用 MP-AOF（多文件）前会把新命令双写到重写缓冲区，子进程写完快照后主线程再把缓冲区增量追加进新文件并原子替换。",
+                en: "New writes are mirrored into a rewrite buffer (or incremental MP-AOF files in Redis 7+) and appended atomically once the child snapshot finishes."
+              }
+            }
+          ]
+        }
+      };
+
+      let lang = "zh";
+      let topic = "atlas";
+      let len = "standard";
+      let activeFu = -1;
+      let deepExtraShown = false;
+      let passive = false;
+
+      const $ = (id) => document.getElementById(id);
+
+      function applyStaticI18n() {
+        const dict = I18N[lang];
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+        document.querySelectorAll("[data-i18n]").forEach((el) => {
+          const key = el.getAttribute("data-i18n");
+          if (dict[key] != null) el.innerHTML = dict[key];
+        });
+        $("langBtn").textContent = lang === "zh" ? "EN" : "中文";
+        $("fuLabel").textContent = dict.fu_label;
+        document.querySelectorAll(".len-btn").forEach((b) => {
+          const v = b.dataset.len;
+          b.textContent = lang === "zh"
+            ? { quick: "速答 Alt+1", standard: "标准 Alt+2", deep: "深挖 Alt+3" }[v]
+            : { quick: "Quick Alt+1", standard: "Std Alt+2", deep: "Deep Alt+3" }[v];
+        });
+        $("togglePassiveBtn").textContent = lang === "zh" ? "穿透切换 Ctrl+Alt+I" : "Click-through Ctrl+Alt+I";
+        renderDemo();
+      }
+
+      function renderDemo() {
+        const dict = I18N[lang];
+        const t = DEMO[topic];
+        $("demoShell").classList.toggle("is-passive", passive);
+        $("interactionLabel").textContent = passive ? dict.int_off : dict.int_on;
+        $("qSource").textContent = t.source[lang];
+
+        document.querySelectorAll(".topic-tab").forEach((b) => {
+          b.classList.toggle("active", b.dataset.topic === topic);
+        });
+        document.querySelectorAll(".len-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.len === len);
+        });
+
+        if (activeFu >= 0) {
+          const fu = t.followUps[activeFu];
+          $("qText").textContent = fu.q[lang];
+          $("aBadge").textContent = dict.badge_hot;
+          $("aTiming").textContent = `${len} · 0ms hot-slot`;
+          $("aContent").textContent = fu.a[lang];
+          $("aExtra").hidden = true;
+        } else {
+          $("qText").textContent = t.question[lang];
+          $("aBadge").textContent = dict.badge_ready;
+          $("aTiming").textContent = `${len} · local card`;
+          $("aContent").textContent = t.answers[len][lang];
+          if (deepExtraShown && len === "deep") {
+            $("aExtra").hidden = false;
+            $("aExtra").innerHTML = `<strong>${dict.extra_prefix}</strong>${t.deepExtra[lang]}`;
+          } else {
+            $("aExtra").hidden = true;
+          }
+        }
+
+        const deepBtn = $("deepDiveBtn");
+        deepBtn.disabled = passive || (activeFu < 0 && deepExtraShown && len === "deep");
+        deepBtn.textContent = (!deepBtn.disabled || passive) ? dict.deep_btn : dict.deep_done;
+
+        const fuList = $("fuList");
+        fuList.innerHTML = "";
+        t.followUps.forEach((fu, idx) => {
+          if (idx > 0) {
+            const sep = document.createElement("span");
+            sep.textContent = "·";
+            sep.style.color = "var(--text-tertiary)";
+            sep.style.alignSelf = "center";
+            fuList.appendChild(sep);
+          }
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "fu-chip";
+          btn.disabled = passive;
+          btn.textContent = fu.chip[lang];
+          btn.addEventListener("click", () => {
+            if (passive) return;
+            activeFu = idx;
+            deepExtraShown = false;
+            renderDemo();
+          });
+          fuList.appendChild(btn);
+        });
+      }
+
+      document.querySelectorAll(".topic-tab").forEach((b) => {
+        b.addEventListener("click", () => {
+          topic = b.dataset.topic;
+          activeFu = -1;
+          deepExtraShown = false;
+          renderDemo();
+        });
+      });
+
+      document.querySelectorAll(".len-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          len = b.dataset.len;
+          activeFu = -1;
+          if (len !== "deep") deepExtraShown = false;
+          renderDemo();
+        });
+      });
+
+      $("deepDiveBtn").addEventListener("click", () => {
+        if (passive) return;
+        activeFu = -1;
+        len = "deep";
+        deepExtraShown = true;
+        renderDemo();
+      });
+
+      $("togglePassiveBtn").addEventListener("click", () => {
+        passive = !passive;
+        renderDemo();
+      });
+
+      $("langBtn").addEventListener("click", () => {
+        lang = lang === "zh" ? "en" : "zh";
+        applyStaticI18n();
+      });
+
+      $("themeBtn").addEventListener("click", () => {
+        const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+        document.documentElement.dataset.theme = next;
+        try { localStorage.setItem("cb-theme", next); } catch {}
+      });
+
+      $("copyShaBtn").addEventListener("click", async () => {
+        const val = $("shaValue").textContent.trim();
+        try {
+          await navigator.clipboard.writeText(val);
+        } catch {
+          const ta = document.createElement("textarea");
+          ta.value = val;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        $("copyShaBtn").textContent = I18N[lang].copied_sha;
+        setTimeout(() => {
+          $("copyShaBtn").textContent = I18N[lang].copy_sha;
+        }, 1600);
+      });
+
+      applyStaticI18n();
+    })();
+  </script>
+</body>
+</html>
