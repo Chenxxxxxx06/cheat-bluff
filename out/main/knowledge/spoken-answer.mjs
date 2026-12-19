@@ -39,4 +39,23 @@ export function cardAnswerTexts(card) {
   return [card.answer??card.summary,...Object.values(card.spokenAnswers??{})].filter(v=>typeof v==='string');
 }
 
-export const PROJECT_NAMES = Object.freeze({profile:'个人资料'});
+export const PROJECT_NAMES = Object.freeze({
+  'atlas-agent': 'AtlasAgent',
+  'sim-engine': 'SimPolicy · SimEngine 数据管线',
+  'sim-policy': 'SimPolicy · 策略模型',
+  'query-memory': 'QueryMemory',
+  'prism-vision': 'PrismVision',
+  'wind-ops': 'WindOps',
+  'iron-pet': 'IronPet',
+  profile: '个人资料',
+  'bagu-agent': '01 · AI Agent 架构与工程',
+  'bagu-rag': '02 · RAG 检索增强全链路',
+  'bagu-mcp': '03 · 工具调用 / MCP / Skill',
+  'bagu-llm': '04 · Transformer / 微调 / 推理部署',
+  'bagu-framework': '05 · LangGraph 框架与 AI 编程',
+  'bagu-os': '06 · 操作系统核心八股',
+  'bagu-network': '07 · 计算机网络核心八股',
+  'bagu-mysql': '08 · MySQL 与存储引擎八股',
+  'bagu-redis': '09 · Redis 缓存与消息队列八股',
+  'bagu-python-algo': '10 · Python 底层与高频手撕算法',
+});

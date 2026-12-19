@@ -377,9 +377,6 @@ async function extractCandidate(bytes, candidate, ocr) {
     }
     return { text: decodeUtf8(bytes), mediaType: mediaTypeFor(extension) };
   }
-  if (candidate.kind === "image") {
-    return extractUploadedDocument(Buffer.from(bytes), candidate.relativePath, mediaTypeFor(extension), { ocr });
-  }
   return extractUploadedDocument(Buffer.from(bytes), candidate.relativePath, mediaTypeFor(extension), { ocr });
 }
 

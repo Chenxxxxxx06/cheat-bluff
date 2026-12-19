@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import {validateDisplayName,validateReviewPatch,buildInterviewArchive,registerInterviewWorkflowIpc} from '../out/main/interview-workflow.mjs';
 import {resolveConversationContext,mergeProjectRetrieval,asksPersonalContribution} from '../out/main/knowledge/conversation-context.mjs';
 import {renderGroundedSelection} from '../out/main/knowledge/grounded-project-answer.mjs';
-const projects=['DemoAlpha','DemoBeta','DemoGamma','DemoDelta','DemoEpsilon'];
+const projects=['atlas-agent','wind-ops','prism-vision','iron-pet','sim-policy'];
 
 test('one reviewed comparison card can cover both projects without unrelated filler',()=>{
- const source={id:0,project:'DemoZeta',question:'DemoZeta和DemoEpsilon分别做什么？',evidenceId:'comparison',sentences:['DemoZeta生产演示，DemoEpsilon学习策略。'],spokenAnswers:{quick:'DemoZeta生产演示，DemoEpsilon学习策略。',standard:'DemoZeta生产演示，DemoEpsilon学习策略。',deep:'DemoZeta生产演示，DemoEpsilon学习策略。'}};
+ const source={id:0,project:'sim-engine',question:'SimEngine和SimPolicy分别做什么？',evidenceId:'comparison',sentences:['SimEngine生产演示，SimPolicy学习策略。'],spokenAnswers:{quick:'SimEngine生产演示，SimPolicy学习策略。',standard:'SimEngine生产演示，SimPolicy学习策略。',deep:'SimEngine生产演示，SimPolicy学习策略。'}};
  const selection=JSON.stringify({selections:[{card:0,sentences:[0],answerMode:'quick'}]});
- assert.equal(renderGroundedSelection(selection,[source],['DemoZeta','DemoEpsilon'],{answerLength:'quick'}).text,source.spokenAnswers.quick);
- assert.throws(()=>renderGroundedSelection(selection,[{...source,spokenAnswers:{...source.spokenAnswers,quick:'只说仿真演示的生产。'}}],['DemoZeta','DemoEpsilon']),/omitted/);
- assert.throws(()=>renderGroundedSelection(selection,[{...source,question:'DemoZeta是什么？'}],['DemoZeta','DemoEpsilon']),/omitted/);
+ assert.equal(renderGroundedSelection(selection,[source],['sim-engine','sim-policy'],{answerLength:'quick'}).text,source.spokenAnswers.quick);
+ assert.throws(()=>renderGroundedSelection(selection,[{...source,spokenAnswers:{...source.spokenAnswers,quick:'只说仿真演示的生产。'}}],['sim-engine','sim-policy']),/omitted/);
+ assert.throws(()=>renderGroundedSelection(selection,[{...source,question:'SimEngine是什么？'}],['sim-engine','sim-policy']),/omitted/);
 });
 test('project renderer emits only validated source sentences, retains boundaries and requires both comparison sides',()=>{
  const sources=[{id:0,project:'a',evidenceId:'a1',sentences:['源码使用词法检索。','没有向量。','不能据此认定个人贡献。']},{id:1,project:'b',evidenceId:'b1',sentences:['论文使用固定规则。']}];
@@ -25,24 +25,24 @@ test('plain-language mode shows one complete card without repeating a second ove
  assert.match(result.text,/具体条件要保留/);assert.doesNotMatch(result.text,/重复的系统介绍/);
 });
 test('follow-up resolves prior user project, cross-project keeps both, new topic resets',()=>{
- const i={answers:[{role:'user',content:'DemoGamma怎么处理视频？'},{role:'assistant',content:'DemoDelta是错误模型输出，不应锚定'}]};
- assert.deepEqual(resolveConversationContext('那它的速度呢？',i,projects).projects,['DemoGamma']);
- assert.deepEqual(resolveConversationContext('和DemoAlpha比有什么区别？',i,projects).projects,['DemoAlpha','DemoGamma']);
- assert.deepEqual(resolveConversationContext('DemoDelta支持OCR吗？',i,projects).projects,['DemoDelta']);
+ const i={answers:[{role:'user',content:'PrismVision怎么处理视频？'},{role:'assistant',content:'IronPet是错误模型输出，不应锚定'}]};
+ assert.deepEqual(resolveConversationContext('那它的速度呢？',i,projects).projects,['prism-vision']);
+ assert.deepEqual(resolveConversationContext('和AtlasAgent比有什么区别？',i,projects).projects,['atlas-agent','prism-vision']);
+ assert.deepEqual(resolveConversationContext('IronPet支持OCR吗？',i,projects).projects,['iron-pet']);
  assert.deepEqual(resolveConversationContext('八股：TCP为什么三次握手？',i,projects).projects,[]);
  const alg={answers:[{role:'user',content:'LeetCode两数之和'}]};
  assert.equal(resolveConversationContext('刚才的代码遇到重复下标怎么办？',alg,projects).questionType,'algorithm');
- assert.equal(resolveConversationContext('DemoBeta怎么发布？',{},projects).projects[0],'DemoBeta');
+ assert.equal(resolveConversationContext('WindOps怎么发布？',{},projects).projects[0],'wind-ops');
 });
 test('cross-project merge balances independent evidence and deduplicates chunks',()=>{
  const c=(id,project)=>({documentId:id,curatedAnswer:{project}});
- const result=mergeProjectRetrieval([{citations:[c('a','DemoBeta'),c('a','DemoBeta'),c('b','DemoBeta'),c('noise','DemoGamma')]},{citations:[c('c','DemoDelta'),c('d','DemoDelta')]}],['DemoBeta','DemoDelta'],4);
+ const result=mergeProjectRetrieval([{citations:[c('a','wind-ops'),c('a','wind-ops'),c('b','wind-ops'),c('noise','prism-vision')]},{citations:[c('c','iron-pet'),c('d','iron-pet')]}],['wind-ops','iron-pet'],4);
  assert.deepEqual(result.citations.map(c=>c.documentId),['a','c','b','d']);
 });
 test('dedup keeps the verified answer chunk rather than the earlier title-only chunk',()=>{
- const title={documentId:'a',documentName:'DemoBeta · 口语讲解',title:'标题'};
- const answer={...title,curatedAnswer:{project:'DemoBeta',answer:'已有证据的完整答案'}};
- const result=mergeProjectRetrieval([{citations:[title,answer]}],['DemoBeta'],12);
+ const title={documentId:'a',documentName:'wind-ops · 口语讲解',title:'标题'};
+ const answer={...title,curatedAnswer:{project:'wind-ops',answer:'已有证据的完整答案'}};
+ const result=mergeProjectRetrieval([{citations:[title,answer]}],['wind-ops'],12);
  assert.equal(result.citations.length,1);assert.equal(result.citations[0].curatedAnswer.answer,answer.curatedAnswer.answer);
 });
 test('HR paraphrases retain profile context and route actual work to contribution evidence',()=>{

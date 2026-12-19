@@ -27,6 +27,7 @@ export function createParaformerAsrService(settingsStore, options = {}) {
       return new Promise((resolve, reject) => {
         let session = null;
         let settled = false;
+        let lastError = null;
         const finish = (error = null) => {
           if (settled) return;
           settled = true;
@@ -35,14 +36,17 @@ export function createParaformerAsrService(settingsStore, options = {}) {
           if (error) reject(error);
           else resolve({ ok: true });
         };
-        const timer = setTimeout(() => finish(new Error("实时语音连接测试超时。")), timeoutMs);
+        const timer = setTimeout(() => finish(new Error(lastError || "实时语音连接测试超时。")), timeoutMs);
         timer.unref?.();
         try {
           session = service.createSession({
             onStatus: (state) => {
               if (state === "ready" || state === "reconnected") finish();
             },
-            onError: (message) => finish(new Error(message)),
+            onError: (message, details) => {
+              lastError = message;
+              if (!details?.recoverable) finish(new Error(message));
+            },
           });
         } catch (error) {
           finish(error);
@@ -91,6 +95,8 @@ class ParaformerSession {
     this.connectionGeneration = 0;
     this.lastFinalTranscript = null;
     this.reconnectDuplicateCandidate = null;
+    this.disableVocabulary = false;
+    this.clarityProcessor = options.speechClarity === false ? null : createSpeechClarityProcessor();
     this.connect();
   }
 
@@ -149,7 +155,7 @@ class ParaformerSession {
             task: "asr",
             function: "recognition",
             model: this.activeModel,
-            parameters: asrParameters(this.activeModel),
+            parameters: asrParameters(this.activeModel, this.disableVocabulary ? "" : this.credentials?.asrVocabularyId),
             input: {},
           },
         }));
@@ -187,7 +193,10 @@ class ParaformerSession {
 
   pushStereoPcm(bytes) {
     if (this.closed || !bytes?.byteLength) return;
-    const mono = extractAudioChannel(Buffer.from(bytes), this.channel);
+    const rawMono = extractAudioChannel(Buffer.from(bytes), this.channel);
+    const mono = this.clarityProcessor && rawMono.byteLength >= 320
+      ? enhanceSpeechPcm16Mono(rawMono, this.clarityProcessor)
+      : rawMono;
     for (let offset = 0; offset < mono.byteLength; offset += PCM_CHUNK_BYTES) {
       const chunk = mono.subarray(offset, Math.min(mono.byteLength, offset + PCM_CHUNK_BYTES));
       if (this.taskStarted && this.socket?.readyState === WebSocket.OPEN) {
@@ -292,7 +301,11 @@ class ParaformerSession {
     if (event === "task-failed") {
       const upstreamCode = safeText(message?.header?.error_code ?? "");
       const upstreamMessage = safeText(message?.header?.error_message ?? upstreamCode ?? "未知错误");
-      const recoverable = isRecoverableTaskFailure(upstreamCode, upstreamMessage);
+      const vocabRejected = !this.disableVocabulary
+        && Boolean(this.credentials?.asrVocabularyId)
+        && /(?:vocab|customiz)/i.test(`${upstreamCode} ${upstreamMessage}`);
+      if (vocabRejected) this.disableVocabulary = true;
+      const recoverable = vocabRejected || isRecoverableTaskFailure(upstreamCode, upstreamMessage);
       this.handleConnectionFailure(
         this.socket,
         `语音识别失败：${upstreamMessage || "未知错误"}`,
@@ -407,6 +420,87 @@ export function extractAudioChannel(interleaved, channel) {
   return mono;
 }
 
+const TARGET_SPEECH_RMS = 0.068;
+const MAX_CLARITY_GAIN = 3.2;
+const SILENCE_FLOOR_RMS = 0.0025;
+const SILENCE_FLOOR_PEAK = 0.009;
+
+export function createSpeechClarityProcessor() {
+  return {
+    prevIn: 0,
+    prevHp: 0,
+    gain: 1.0,
+    noiseFloorRms: 0.0028,
+  };
+}
+
+function softLimitInt16(sample) {
+  const abs = Math.abs(sample);
+  if (abs <= 26_000) return Math.round(sample);
+  const compressed = 26_000 + 6_767 * Math.tanh((abs - 26_000) / 6_767);
+  return Math.max(-32_768, Math.min(32_767, Math.round(Math.sign(sample) * compressed)));
+}
+
+export function enhanceSpeechPcm16Mono(mono, processor = createSpeechClarityProcessor()) {
+  const samples = Math.floor((mono?.byteLength ?? 0) / 2);
+  if (samples <= 0) return Buffer.alloc(0);
+  const filtered = new Float64Array(samples);
+  let prevIn = processor.prevIn ?? 0;
+  let prevHp = processor.prevHp ?? 0;
+  let sqSum = 0;
+  let peakAbs = 0;
+  for (let i = 0; i < samples; i += 1) {
+    const x = mono.readInt16LE(i * 2);
+    const hp = x - prevIn + 0.988 * prevHp;
+    prevIn = x;
+    prevHp = hp;
+    filtered[i] = hp;
+    sqSum += hp * hp;
+    const abs = Math.abs(hp);
+    if (abs > peakAbs) peakAbs = abs;
+  }
+  processor.prevIn = prevIn;
+  processor.prevHp = prevHp;
+
+  const rms = Math.sqrt(sqSum / samples) / 32_768;
+  const peak = peakAbs / 32_768;
+  const crest = peak / Math.max(1e-6, rms);
+  let noiseFloorRms = processor.noiseFloorRms ?? 0.0028;
+  if (rms <= noiseFloorRms) {
+    noiseFloorRms = Math.max(0.0008, noiseFloorRms * 0.75 + rms * 0.25);
+  } else if (rms < 0.0082 && crest < 2.05) {
+    // Track steady low-crest laptop fan / AC room hum upward so stationary noise isn't pumped 3x.
+    noiseFloorRms = Math.min(0.0075, noiseFloorRms * 0.86 + rms * 0.14);
+  }
+  processor.noiseFloorRms = noiseFloorRms;
+
+  const effectiveSilenceRms = Math.max(SILENCE_FLOOR_RMS, noiseFloorRms * 1.65);
+  const effectiveSilencePeak = Math.max(SILENCE_FLOOR_PEAK, noiseFloorRms * 3.1);
+  let nextGain = processor.gain ?? 1.0;
+  if (rms < effectiveSilenceRms && peak < effectiveSilencePeak) {
+    // Relax smoothly toward unity during silence / stationary fan hum so room noise floor is never boosted into VAD.
+    nextGain = nextGain * 0.84 + 1.0 * 0.16;
+  } else {
+    let desired = Math.min(MAX_CLARITY_GAIN, Math.max(0.95, TARGET_SPEECH_RMS / Math.max(0.004, rms)));
+    if (peak > 0.01 && peak * desired > 0.88) {
+      desired = Math.max(0.75, 0.88 / peak);
+    }
+    const alpha = desired < nextGain ? 0.52 : 0.30;
+    nextGain = nextGain * (1 - alpha) + desired * alpha;
+    // Hard post-smoothing peak headroom ceiling prevents initial plosives from slamming into tanh clipping.
+    if (peak > 0.01 && peak * nextGain > 0.88) {
+      nextGain = Math.max(0.75, 0.88 / peak);
+    }
+  }
+  processor.gain = nextGain;
+
+  const out = Buffer.allocUnsafe(samples * 2);
+  for (let i = 0; i < samples; i += 1) {
+    out.writeInt16LE(softLimitInt16(filtered[i] * nextGain), i * 2);
+  }
+  return out;
+}
+
 function safeText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
 }
@@ -424,13 +518,30 @@ function isRecoverableTaskFailure(code, message) {
   return !/(invalid|authentication|unauthori[sz]ed|forbidden|api.?key|model.?not.?found|parameter)/i.test(text);
 }
 
-function asrParameters(model) {
+function asrParameters(model, vocabularyId = "") {
   const common = { format: "pcm", sample_rate: 16_000 };
-  if (!String(model).startsWith("paraformer")) return common;
+  const name = String(model ?? "").trim().toLowerCase();
+  const cleanVocab = typeof vocabularyId === "string" && /^vocab-[a-z0-9-]+$/i.test(vocabularyId.trim())
+    ? vocabularyId.trim()
+    : "";
+  if (name.startsWith("fun-asr")) {
+    return {
+      ...common,
+      language_hints: ["zh", "en"],
+      semantic_punctuation_enabled: false,
+      max_sentence_silence: 340,
+      punctuation_prediction_enabled: true,
+      inverse_text_normalization_enabled: true,
+      heartbeat: true,
+    };
+  }
+  if (!name.startsWith("paraformer")) return common;
   return {
     ...common,
+    ...(name.includes("v2") || name.includes("8k") ? { language_hints: ["zh", "en"] } : {}),
+    ...(cleanVocab && name.includes("v2") ? { vocabulary_id: cleanVocab } : {}),
     semantic_punctuation_enabled: false,
-    max_sentence_silence: 500,
+    max_sentence_silence: 360,
     multi_threshold_mode_enabled: true,
     punctuation_prediction_enabled: true,
     inverse_text_normalization_enabled: true,

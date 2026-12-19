@@ -5,11 +5,12 @@ import Store from "electron-store";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { existsSync, promises } from "node:fs";
-import { basename, dirname, extname, join, normalize, resolve, win32 } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, win32 } from "node:path";
 import { randomUUID } from "node:crypto";
 import sharp from "sharp";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import electronUpdater from "electron-updater";
+import { authorizeTrustedRendererFrame } from "./interview-export.mjs";
 //#region src/shared/appearance.ts
 var SUPPORTED_ACCENTS = [
 	"default",
@@ -78,6 +79,7 @@ var IPC_FILES = {
 };
 var IPC_OVERLAY = {
 	SET_IGNORE_MOUSE: "overlay:set-ignore-mouse",
+	SET_TYPING_FOCUS: "overlay:set-typing-focus",
 	SET_CONTENT_PROTECTION: "overlay:set-content-protection",
 	GET_CONTENT_PROTECTION: "overlay:get-content-protection",
 	CAPTURE_SCREEN: "overlay:capture-screen",
@@ -177,6 +179,10 @@ var OVERLAY_SHORTCUTS = [
 		action: "toggle_auto_answer"
 	},
 	{
+		accelerator: "Control+Alt+C",
+		action: "cancel_answer"
+	},
+	{
 		accelerator: "Control+Alt+1",
 		action: "ask_transcript_1"
 	},
@@ -242,6 +248,7 @@ var REGISTERED_OVERLAY_SHORTCUT_ACTION_SET = /* @__PURE__ */ new Set([
 	"end_session",
 	"quit_app",
 	"toggle_auto_answer",
+	"cancel_answer",
 	"ask_transcript_1",
 	"ask_transcript_2",
 	"ask_transcript_3",
@@ -372,6 +379,12 @@ var onboardStore = {
 		return store.get("onboard.milestones", { ...DEFAULT_ONBOARD_MILESTONES });
 	},
 	setMilestone(key, value) {
+		if (typeof key !== "string" || !Object.hasOwn(DEFAULT_ONBOARD_MILESTONES, key)) {
+			throw new TypeError(`Invalid onboard milestone: ${String(key)}`);
+		}
+		if (typeof value !== "boolean") {
+			throw new TypeError("Onboard milestone value must be a boolean");
+		}
 		store.set(`onboard.milestones.${key}`, value);
 	},
 	setCompleted(completed) {
@@ -517,6 +530,7 @@ function getAccent() {
 * @throws Error if the accent is not supported
 */
 function setAccent(accent) {
+	if (typeof accent !== "string") throw new TypeError("Accent preference must be a string");
 	const trimmed = accent.trim();
 	if (!trimmed || trimmed.toLowerCase() === "default") return clearAccent();
 	const normalized = normalizeAccent(trimmed);
@@ -541,13 +555,16 @@ function clearAccent() {
 * Register accent IPC handlers.
 */
 function registerAccentIpc() {
-	ipcMain.handle(IPC_ACCENT.GET, () => {
+	ipcMain.handle(IPC_ACCENT.GET, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return getAccent();
 	});
-	ipcMain.handle(IPC_ACCENT.SET, (_event, accent) => {
+	ipcMain.handle(IPC_ACCENT.SET, (event, accent) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return setAccent(accent);
 	});
-	ipcMain.handle(IPC_ACCENT.CLEAR, () => {
+	ipcMain.handle(IPC_ACCENT.CLEAR, (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return clearAccent();
 	});
 }
@@ -628,7 +645,6 @@ function collectSidecarStderr(lines) {
 //#region src/main/realtime/audio-stream.ts
 var SIDECAR_SAMPLE_RATE_HZ = 16e3;
 var SIDECAR_FRAME_BYTES = 4;
-SIDECAR_SAMPLE_RATE_HZ / 1e3 * 40 * SIDECAR_FRAME_BYTES;
 var REALTIME_WS_CHUNK_BYTES = SIDECAR_SAMPLE_RATE_HZ / 1e3 * 40 * SIDECAR_FRAME_BYTES;
 var PCM16_SCALE = 32768;
 var SILENT_PEAK_THRESHOLD = 5e-4;
@@ -928,17 +944,21 @@ function setAudioDeviceSelection(selection) {
 	return audioDevicesStore.setSelection(nextSelection);
 }
 function registerAudioDevicesIpc() {
-	ipcMain.handle(IPC_AUDIO_DEVICES.GET_STATE, async () => {
+	ipcMain.handle(IPC_AUDIO_DEVICES.GET_STATE, async (event) => {
+		assertTrustedRendererIpcSender(event);
 		return getAudioDeviceState();
 	});
-	ipcMain.handle(IPC_AUDIO_DEVICES.SET_SELECTION, async (_event, selection) => {
+	ipcMain.handle(IPC_AUDIO_DEVICES.SET_SELECTION, async (event, selection) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		setAudioDeviceSelection(selection);
 		return getAudioDeviceState();
 	});
 	ipcMain.handle(IPC_AUDIO_DEVICES.START_METER, async (event, options) => {
-		startMeter(event.sender, options.kind);
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
+		startMeter(event.sender, options?.kind);
 	});
-	ipcMain.handle(IPC_AUDIO_DEVICES.STOP_METER, async () => {
+	ipcMain.handle(IPC_AUDIO_DEVICES.STOP_METER, async (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		stopMeter();
 	});
 }
@@ -1206,6 +1226,7 @@ var MAX_TOKEN_LENGTH = 8192;
 * @throws Error if the token is invalid
 */
 function validateAccessToken(token) {
+	if (typeof token !== "string") throw new TypeError("Access token must be a string");
 	const trimmed = token.trim();
 	if (!trimmed) throw new Error("Access token is empty");
 	if (trimmed.length > MAX_TOKEN_LENGTH) throw new Error("Access token too large");
@@ -1259,16 +1280,20 @@ function getAuthStatus() {
 * Register auth IPC handlers.
 */
 function registerAuthIpc() {
-	ipcMain.handle(IPC_AUTH.SAVE_TOKEN, (_event, accessToken) => {
+	ipcMain.handle(IPC_AUTH.SAVE_TOKEN, (event, accessToken) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return saveAuthToken(accessToken);
 	});
-	ipcMain.handle(IPC_AUTH.LOAD_TOKEN, () => {
+	ipcMain.handle(IPC_AUTH.LOAD_TOKEN, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return loadAuthToken();
 	});
-	ipcMain.handle(IPC_AUTH.CLEAR_TOKEN, () => {
+	ipcMain.handle(IPC_AUTH.CLEAR_TOKEN, (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		clearAuthToken();
 	});
-	ipcMain.handle(IPC_AUTH.STATUS, () => {
+	ipcMain.handle(IPC_AUTH.STATUS, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return getAuthStatus();
 	});
 }
@@ -1347,9 +1372,6 @@ var KNOWLEDGE_DOCUMENT_FILE_FORMATS = {
 		maxSizeBytes: KNOWLEDGE_DOCUMENT_IMAGE_MAX_SIZE_BYTES
 	}
 };
-Object.keys(KNOWLEDGE_DOCUMENT_FILE_FORMATS);
-Array.from(new Set(Object.values(KNOWLEDGE_DOCUMENT_FILE_FORMATS).map((format) => format.contentType)));
-Math.max(...Object.values(KNOWLEDGE_DOCUMENT_FILE_FORMATS).map((format) => format.maxSizeBytes));
 //#endregion
 //#region src/shared/files.ts
 var MAX_BINARY_DOCUMENT_BYTES = 50 * 1024 * 1024;
@@ -1620,6 +1642,7 @@ function toUint8Array(buffer) {
 }
 //#endregion
 //#region src/main/ipc/files.ts
+var MAX_FILE_TOKENS = 128;
 var fileTokenEntries = /* @__PURE__ */ new Map();
 var supportedFileExtensions = new Set(SUPPORTED_FILE_TOKEN_EXTENSIONS);
 var imageFileExtensions = /* @__PURE__ */ new Set([
@@ -1647,6 +1670,7 @@ function isNormalizableImageFileExtension(extension) {
 	return normalizableImageFileExtensions.has(extension);
 }
 function normalizeFileToken(fileToken) {
+	if (typeof fileToken !== "string") throw new TypeError("File token must be a string");
 	const trimmed = fileToken.trim();
 	if (!trimmed) throw new Error("File token is empty");
 	return trimmed;
@@ -1689,9 +1713,14 @@ async function validateTokenEntry(entry) {
 	await assertFileContentMatchesExtension(entry.filePath, currentExtension);
 	return entry;
 }
-function createFileHandle(entry) {
+function createFileHandle(entry, ownerWebContentsId) {
 	const fileToken = randomUUID();
-	fileTokenEntries.set(fileToken, entry);
+	while (fileTokenEntries.size >= MAX_FILE_TOKENS) {
+		const oldestKey = fileTokenEntries.keys().next().value;
+		if (oldestKey === void 0) break;
+		fileTokenEntries.delete(oldestKey);
+	}
+	fileTokenEntries.set(fileToken, { ...entry, ownerWebContentsId });
 	return {
 		fileToken,
 		name: entry.name,
@@ -1700,14 +1729,16 @@ function createFileHandle(entry) {
 		extension: entry.extension
 	};
 }
-async function resolveFileEntryFromToken(fileToken) {
+async function resolveFileEntryFromToken(fileToken, ownerWebContentsId) {
 	const normalizedToken = normalizeFileToken(fileToken);
 	const entry = fileTokenEntries.get(normalizedToken);
-	if (!entry) throw new Error("attachment_source_changed");
+	if (!entry || (entry.ownerWebContentsId !== void 0 && entry.ownerWebContentsId !== ownerWebContentsId)) {
+		throw new Error("attachment_source_changed");
+	}
 	return validateTokenEntry(entry);
 }
-async function normalizeImageAttachmentFromToken(fileToken) {
-	const entry = await resolveFileEntryFromToken(fileToken);
+async function normalizeImageAttachmentFromToken(fileToken, ownerWebContentsId) {
+	const entry = await resolveFileEntryFromToken(fileToken, ownerWebContentsId);
 	if (!isNormalizableImageFileExtension(entry.extension)) throw new Error("Selected file is not an image");
 	return normalizeImageAttachmentBytes({
 		bytes: await readStableFileBytes(entry),
@@ -1722,31 +1753,45 @@ async function readStableFileBytes(entry) {
 	return bytes;
 }
 function registerFilesIpc() {
-	ipcMain.handle(IPC_FILES.OPEN_DIALOG, async (_event, options) => {
-		const properties = ["openFile"];
+	ipcMain.handle(IPC_FILES.OPEN_DIALOG, async (event, options) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
+		const properties = ["openFile", "dontAddToRecent"];
 		if (options?.multiple) properties.push("multiSelections");
-		const result = await dialog.showOpenDialog({
+		const ownerWindow = BrowserWindow.fromWebContents(event.sender);
+		const dialogOpts = {
 			properties,
-			filters: options?.filters
-		});
+			filters: Array.isArray(options?.filters) ? options.filters : void 0
+		};
+		const result = ownerWindow
+			? await dialog.showOpenDialog(ownerWindow, dialogOpts)
+			: await dialog.showOpenDialog(dialogOpts);
 		if (result.canceled) return null;
-		return (await Promise.all(result.filePaths.map(validateSelectedFile))).map(createFileHandle);
+		const ownerId = event.sender.id;
+		return (await Promise.all(result.filePaths.map(validateSelectedFile))).map((entry) => createFileHandle(entry, ownerId));
 	});
-	ipcMain.handle(IPC_FILES.STAT, async (_event, fileToken) => {
-		const entry = await resolveFileEntryFromToken(fileToken);
+	ipcMain.handle(IPC_FILES.STAT, async (event, fileToken) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
+		const entry = await resolveFileEntryFromToken(fileToken, event.sender.id);
 		return {
 			sizeBytes: entry.sizeBytes,
 			mtimeMs: entry.mtimeMs
 		};
 	});
-	ipcMain.handle(IPC_FILES.READ_FILE, async (_event, fileToken) => {
-		return readStableFileBytes(await resolveFileEntryFromToken(fileToken));
+	ipcMain.handle(IPC_FILES.READ_FILE, async (event, fileToken) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
+		return readStableFileBytes(await resolveFileEntryFromToken(fileToken, event.sender.id));
 	});
-	ipcMain.handle(IPC_FILES.RELEASE, (_event, fileToken) => {
-		fileTokenEntries.delete(normalizeFileToken(fileToken));
+	ipcMain.handle(IPC_FILES.RELEASE, (event, fileToken) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
+		const normalizedToken = normalizeFileToken(fileToken);
+		const entry = fileTokenEntries.get(normalizedToken);
+		if (entry && (entry.ownerWebContentsId === void 0 || entry.ownerWebContentsId === event.sender.id)) {
+			fileTokenEntries.delete(normalizedToken);
+		}
 	});
-	ipcMain.handle(IPC_FILES.NORMALIZE_IMAGE, async (_event, fileToken) => {
-		return normalizeImageAttachmentFromToken(fileToken);
+	ipcMain.handle(IPC_FILES.NORMALIZE_IMAGE, async (event, fileToken) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
+		return normalizeImageAttachmentFromToken(fileToken, event.sender.id);
 	});
 }
 //#endregion
@@ -1923,6 +1968,7 @@ function getLocale() {
 * @throws Error if the locale is not supported
 */
 function setLocale(locale) {
+	if (typeof locale !== "string") throw new TypeError("Locale preference must be a string");
 	const trimmed = locale.trim();
 	if (!trimmed || trimmed.toLowerCase() === "auto") return clearLocale();
 	const normalized = normalizeLocale(trimmed);
@@ -1948,16 +1994,20 @@ function clearLocale() {
 * Register locale IPC handlers.
 */
 function registerLocaleIpc() {
-	ipcMain.handle(IPC_LOCALE.GET_SYSTEM, () => {
+	ipcMain.handle(IPC_LOCALE.GET_SYSTEM, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return getSystemLocale();
 	});
-	ipcMain.handle(IPC_LOCALE.GET, () => {
+	ipcMain.handle(IPC_LOCALE.GET, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return getLocale();
 	});
-	ipcMain.handle(IPC_LOCALE.SET, (_event, locale) => {
+	ipcMain.handle(IPC_LOCALE.SET, (event, locale) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return setLocale(locale);
 	});
-	ipcMain.handle(IPC_LOCALE.CLEAR, () => {
+	ipcMain.handle(IPC_LOCALE.CLEAR, (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return clearLocale();
 	});
 }
@@ -2007,11 +2057,18 @@ function registerProtocolScheme() {
 */
 function setupProtocolHandler() {
 	protocol.handle(PROTOCOL_SCHEME, (request) => {
-		const url = new URL(request.url);
-		let pathname = decodeURIComponent(url.pathname);
+		let pathname;
+		try {
+			const url = new URL(request.url);
+			pathname = decodeURIComponent(url.pathname);
+		} catch {
+			return new Response("Bad Request", { status: 400 });
+		}
+		if (pathname.includes("\0")) return new Response("Bad Request", { status: 400 });
 		if (pathname.startsWith("/")) pathname = pathname.slice(1);
-		const resolved = normalize(join(RENDERER_DIR, pathname));
-		if (!resolved.startsWith(RENDERER_DIR)) return new Response("Forbidden", { status: 403 });
+		const resolved = resolve(RENDERER_DIR, pathname);
+		const rel = relative(resolve(RENDERER_DIR), resolved);
+		if (rel.startsWith("..") || isAbsolute(rel)) return new Response("Forbidden", { status: 403 });
 		const filePath = pathname && existsSync(resolved) ? resolved : join(RENDERER_DIR, "index.html");
 		return net.fetch(pathToFileURL(filePath).href);
 	});
@@ -2103,6 +2160,15 @@ function isInternalRendererURL(url, runtime) {
 		}
 	}
 	return url.protocol === INTERNAL_PROTOCOL && url.host === INTERNAL_HOST;
+}
+function assertTrustedRendererIpcSender(event, options = { allowOverlay: true }) {
+	const allowOverlay = options?.allowOverlay ?? true;
+	if (!authorizeTrustedRendererFrame(event, BrowserWindow, { allowOverlay })) {
+		throw new Error("Untrusted IPC sender");
+	}
+	if (!allowOverlay && getOverlayWindowForSender(event?.sender)) {
+		throw new Error("Overlay IPC denied");
+	}
 }
 //#endregion
 //#region src/main/windows/main.ts
@@ -2268,73 +2334,6 @@ function hideMainWindow() {
 	if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
 }
 //#endregion
-//#region src/main/windows/onboard.ts
-var SHOW_FALLBACK_TIMEOUT_MS = 5e3;
-var getOnboardOptions = () => {
-	return {
-		width: 928,
-		height: 544,
-		resizable: false,
-		show: false,
-		frame: false,
-		transparent: true,
-		hasShadow: true,
-		backgroundColor: "#00000000",
-		webPreferences: {
-			preload: preloadEntryPath,
-			sandbox: false,
-			contextIsolation: true
-		}
-	};
-};
-var onboardWindow = null;
-function createOnboardWindow() {
-	// Cheater is local-only: onboarding and account login are permanently disabled.
-	return createMainWindow();
-	if (onboardWindow && !onboardWindow.isDestroyed()) return onboardWindow;
-	onboardWindow = new BrowserWindow(getOnboardOptions());
-	const windowRef = onboardWindow;
-	let windowReadyToShow = false;
-	let rendererReady = false;
-	const tryShowWindow = () => {
-		if (windowRef.isDestroyed() || windowRef.isVisible()) return;
-		if (windowReadyToShow && rendererReady) windowRef.show();
-	};
-	const handleRendererMessage = (_event, channel) => {
-		if (channel !== IPC_WINDOW.RENDERER_READY) return;
-		rendererReady = true;
-		tryShowWindow();
-	};
-	const fallbackTimer = setTimeout(() => {
-		if (windowRef.isDestroyed() || windowRef.isVisible()) return;
-		windowRef.show();
-	}, SHOW_FALLBACK_TIMEOUT_MS);
-	windowRef.once("ready-to-show", () => {
-		windowReadyToShow = true;
-		tryShowWindow();
-	});
-	windowRef.webContents.on("ipc-message", handleRendererMessage);
-	windowRef.once("show", () => {
-		clearTimeout(fallbackTimer);
-	});
-	windowRef.on("closed", () => {
-		clearTimeout(fallbackTimer);
-		onboardWindow = null;
-	});
-	installNavigationGuard(windowRef.webContents, {
-		windowName: "onboard",
-		openExternal: (url) => shell.openExternal(url)
-	});
-	windowRef.loadURL(getRendererURL("/"));
-	return windowRef;
-}
-function closeOnboardWindow() {
-	if (onboardWindow && !onboardWindow.isDestroyed()) {
-		onboardWindow.close();
-		onboardWindow = null;
-	}
-}
-//#endregion
 //#region src/main/windows/overlay.ts
 /**
 * Window configuration for overlay (transparent, click-through, always on top).
@@ -2353,7 +2352,9 @@ var getOverlayOptions = (mode) => ({
 	webPreferences: {
 		preload: preloadEntryPath,
 		sandbox: false,
-		contextIsolation: true
+		contextIsolation: true,
+		nodeIntegration: false,
+		webviewTag: false
 	}
 });
 var overlayWindow = null;
@@ -2376,12 +2377,14 @@ function clearPendingCloseTimer() {
 }
 function applyOverlayInteractionMode(window, mode) {
 	currentOverlayInteractionMode = mode;
+	window.__cheaterAllowActivate = false;
 	const focusable = mode === "normal";
 	if (window.isFocusable() !== focusable) window.setFocusable(focusable);
 	if (process.platform === "win32") window.setSkipTaskbar(true);
 	// Forward motion over the transparent desktop; the renderer enables clicks over controls.
 	window.setIgnoreMouseEvents(true, { forward: mode === "normal" });
 	window.setAlwaysOnTop(true, "screen-saver");
+	void globalThis.__CHEATER_WINDOW_STEALTH__?.enforceWindow?.(window, true);
 	if (!window.webContents.isDestroyed()) window.webContents.send(IPC_SHORTCUT.OVERLAY_ACTION, "sync_interaction_mode");
 }
 function applyOverlayContentProtection(window) {
@@ -2435,6 +2438,12 @@ function createOverlayWindow(mode = DEFAULT_OVERLAY_INTERACTION_MODE) {
 	});
 	applyOverlayInteractionMode(overlayWindow, mode);
 	applyOverlayContentProtection(overlayWindow);
+	overlayWindow.on("blur", () => {
+		if (overlayWindow && !overlayWindow.isDestroyed() && overlayWindow.__cheaterAllowActivate) {
+			overlayWindow.__cheaterAllowActivate = false;
+			void globalThis.__CHEATER_WINDOW_STEALTH__?.enforceWindow?.(overlayWindow, true);
+		}
+	});
 	overlayWindow.on("ready-to-show", () => {
 		showOverlayWindow(currentOverlayInteractionMode);
 	});
@@ -2488,13 +2497,6 @@ function closeOverlayWindow() {
 }
 //#endregion
 //#region src/main/windows/index.ts
-function shouldOpenMainWindow() {
-	if (onboardStore.isCompleted()) return true;
-	const milestones = onboardStore.getMilestones();
-	if (!(milestones.welcome && milestones.account && (process.platform !== "darwin" || milestones.permissions))) return false;
-	onboardStore.setCompleted(true);
-	return true;
-}
 /**
 * Initialize windows based on onboard completion status.
 * Windows auto-show after renderer bootstrap completes.
@@ -2511,17 +2513,9 @@ function completeOnboardAndShowMain() {
 	const existingMainWindow = getMainWindow();
 	if (existingMainWindow && !existingMainWindow.isDestroyed()) {
 		showMainWindow();
-		closeOnboardWindow();
 		return;
 	}
-	const mainWindow = createMainWindow();
-	if (mainWindow.isVisible()) {
-		closeOnboardWindow();
-		return;
-	}
-	mainWindow.once("show", () => {
-		closeOnboardWindow();
-	});
+	createMainWindow();
 }
 /**
 * Reset onboard and show onboard window.
@@ -2581,21 +2575,26 @@ function resolveInitialStep() {
 * Register onboard IPC handlers
 */
 function registerOnboardIpc() {
-	ipcMain.handle(IPC_ONBOARD.GET_STATUS, () => {
+	ipcMain.handle(IPC_ONBOARD.GET_STATUS, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return { completed: onboardStore.isCompleted() };
 	});
-	ipcMain.handle(IPC_ONBOARD.GET_INITIAL_STEP, () => {
+	ipcMain.handle(IPC_ONBOARD.GET_INITIAL_STEP, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return resolveInitialStep();
 	});
-	ipcMain.handle(IPC_ONBOARD.SET_MILESTONE, (_event, milestone, value) => {
+	ipcMain.handle(IPC_ONBOARD.SET_MILESTONE, (event, milestone, value) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		onboardStore.setMilestone(milestone, value);
 		return onboardStore.getMilestones();
 	});
-	ipcMain.handle(IPC_ONBOARD.COMPLETE, () => {
+	ipcMain.handle(IPC_ONBOARD.COMPLETE, (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		completeOnboardAndShowMain();
 		return { completed: true };
 	});
-	ipcMain.handle(IPC_ONBOARD.RESET, () => {
+	ipcMain.handle(IPC_ONBOARD.RESET, (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		resetOnboardAndShow();
 		return { completed: false };
 	});
@@ -2642,6 +2641,8 @@ var ANSWER_CANCEL_REASONS = /* @__PURE__ */ new Set([
 	"session_ending"
 ]);
 var ANSWER_AUTOMATION_MODES = /* @__PURE__ */ new Set(["manual", "auto"]);
+var ANSWER_LENGTHS = /* @__PURE__ */ new Set(["quick", "standard", "deep"]);
+var ANSWER_HINT_KINDS = /* @__PURE__ */ new Set(["fast_hint", "verified_card"]);
 var ANSWER_INPUT_MODES = /* @__PURE__ */ new Set([
 	"manual_text",
 	"latest_media_transcript",
@@ -2750,8 +2751,9 @@ function isAnswerTriggerPayload(value) {
 		"text",
 		"useLatestMediaTranscript",
 		"includeScreenshot",
-		"screenshot"
-	]) && isUuid(value.requestId) && (value.parentMessageId === void 0 || isUuid(value.parentMessageId)) && (value.text === void 0 || typeof value.text === "string") && typeof value.useLatestMediaTranscript === "boolean" && typeof value.includeScreenshot === "boolean" && (value.screenshot === void 0 || isAnswerScreenshot(value.screenshot));
+		"screenshot",
+		"answerLength"
+	]) && isUuid(value.requestId) && (value.parentMessageId === void 0 || isUuid(value.parentMessageId)) && (value.text === void 0 || typeof value.text === "string") && typeof value.useLatestMediaTranscript === "boolean" && typeof value.includeScreenshot === "boolean" && (value.screenshot === void 0 || isAnswerScreenshot(value.screenshot)) && (value.answerLength === void 0 || isStringMember(value.answerLength, ANSWER_LENGTHS));
 }
 function isAnswerCancelPayload(value) {
 	return isRecord(value) && hasOnlyKeys(value, ["requestId", "reason"]) && (value.requestId === void 0 || isUuid(value.requestId)) && isStringMember(value.reason, ANSWER_CANCEL_REASONS);
@@ -2850,8 +2852,16 @@ function isAnswerHintPayload(value) {
 		"requestId",
 		"turnId",
 		"revisionId",
-		"text"
-	]) && isUuid(value.requestId) && isNonEmptyString(value.turnId) && isPositiveInteger(value.revisionId) && isNonEmptyString(value.text);
+		"text",
+		"kind",
+		"confidence",
+		"answerLength",
+		"stage",
+		"intent",
+		"strategy",
+		"scope",
+		"cues"
+	]) && isUuid(value.requestId) && isNonEmptyString(value.turnId) && isPositiveInteger(value.revisionId) && isNonEmptyString(value.text) && (value.kind === void 0 || isStringMember(value.kind, ANSWER_HINT_KINDS)) && (value.confidence === void 0 || isUnitLevel(value.confidence)) && (value.answerLength === void 0 || isStringMember(value.answerLength, ANSWER_LENGTHS)) && (value.stage === void 0 || value.stage === "radar" || value.stage === "draft" || value.stage === "ready") && (value.intent === void 0 || isNonEmptyString(value.intent)) && (value.strategy === void 0 || isNonEmptyString(value.strategy)) && (value.scope === void 0 || isNonEmptyString(value.scope)) && (value.cues === void 0 || Array.isArray(value.cues) && value.cues.length <= 4 && value.cues.every(isNonEmptyString));
 }
 function isAudioLevelPayload(value) {
 	return isRecord(value) && hasOnlyKeys(value, ["microphone", "systemAudio", "timestamp"]) && isAudioLevelChannel(value.microphone) && isAudioLevelChannel(value.systemAudio) && isNonNegativeInteger(value.timestamp);
@@ -2935,8 +2945,10 @@ function isAnswerFinishPayload(value) {
 		"requestId",
 		"status",
 		"error",
-		"answerSource"
-	]) && isUuid(value.requestId) && isStringMember(value.status, ANSWER_FINISH_STATUSES) && (value.error === void 0 || typeof value.error === "string") && (value.answerSource === void 0 || ["model", "verified_fundamentals_card", "verified_personal_knowledge_card", "verified_contribution_boundary", "grounded_project_selection", "grounded_evidence_fallback", "grounded_evidence_unavailable"].includes(value.answerSource));
+		"answerSource",
+		"answerLength",
+		"nextFollowUps"
+	]) && isUuid(value.requestId) && isStringMember(value.status, ANSWER_FINISH_STATUSES) && (value.error === void 0 || typeof value.error === "string") && (value.answerSource === void 0 || ["model", "speculative_model", "verified_fundamentals_card", "verified_personal_knowledge_card", "verified_contribution_boundary", "personal_background_unconfirmed", "grounded_project_selection", "grounded_hybrid_direct", "grounded_multipart_answer", "grounded_evidence_fallback", "grounded_evidence_unavailable", "followup_hot_slot", "screen_ocr_fast_code"].includes(value.answerSource)) && (value.answerLength === void 0 || isStringMember(value.answerLength, ANSWER_LENGTHS)) && (value.nextFollowUps === void 0 || Array.isArray(value.nextFollowUps) && value.nextFollowUps.length <= 4 && value.nextFollowUps.every(isNonEmptyString));
 }
 function isInterviewPhysicalConnectionIdentity(value) {
 	return isRecord(value) && hasOnlyKeys(value, [
@@ -4433,7 +4445,7 @@ var config = {
 	/** Current partition: "cn" or "global" */
 	partition: "cn",
 	/** Local HTTP API base URL. */
-	apiBaseUrl: "http://127.0.0.1:43149",
+	apiBaseUrl: `http://127.0.0.1:${Number(process.env.CHEATER_API_PORT) || 43149}`,
 	/** Cloud updates are intentionally disabled in the local-only edition. */
 	cdnBaseUrl: null
 };
@@ -4968,13 +4980,16 @@ function setOverlayShortcutBinding(action, accelerator) {
 	return updated;
 }
 function registerShortcutIpc() {
-	ipcMain.handle(IPC_SHORTCUT.GET_BINDINGS, () => {
+	ipcMain.handle(IPC_SHORTCUT.GET_BINDINGS, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return getOverlayShortcutBindings();
 	});
-	ipcMain.handle(IPC_SHORTCUT.SET_BINDING, (_event, action, accelerator) => {
+	ipcMain.handle(IPC_SHORTCUT.SET_BINDING, (event, action, accelerator) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return setOverlayShortcutBinding(action, accelerator);
 	});
-	ipcMain.handle(IPC_SHORTCUT.RESET_BINDINGS, () => {
+	ipcMain.handle(IPC_SHORTCUT.RESET_BINDINGS, (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		const wasActive = sessionShortcutsActive;
 		if (wasActive) unregisterOverlayShortcuts();
 		shortcutStore.reset();
@@ -4982,7 +4997,8 @@ function registerShortcutIpc() {
 		for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed()) window.webContents.send("shortcut:bindings-changed", getOverlayShortcutBindings());
 		return getOverlayShortcutBindings();
 	});
-	ipcMain.handle(IPC_SHORTCUT.CHECK_CONFLICTS, () => {
+	ipcMain.handle(IPC_SHORTCUT.CHECK_CONFLICTS, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return checkOverlayShortcutConflicts();
 	});
 }
@@ -4999,19 +5015,25 @@ app.on("before-quit", () => {
 	appQuitting = true;
 });
 function registerSessionIpc() {
-	ipcMain.handle(IPC_SESSION.START, async (_event, input, options) => {
+	ipcMain.handle(IPC_SESSION.START, async (event, input, options) => {
+		assertTrustedRendererIpcSender(event);
 		if (!isInterviewSessionStartInput(input)) throw new TypeError("Invalid Interview session start input");
 		return queueInterviewSessionStart(input, options);
 	});
-	ipcMain.handle(IPC_SESSION.END, async (_event, input) => {
+	ipcMain.handle(IPC_SESSION.END, async (event, input) => {
+		assertTrustedRendererIpcSender(event);
 		if (!isInterviewSessionEndInput(input)) throw new TypeError("Invalid Interview session end input");
 		return endInterviewSession(input);
 	});
-	ipcMain.handle(IPC_SESSION.SEND, (_event, input) => {
+	ipcMain.handle(IPC_SESSION.SEND, (event, input) => {
+		assertTrustedRendererIpcSender(event);
 		if (!isInterviewSessionCommandInput(input)) return false;
 		return sendInterviewSessionCommand(input);
 	});
-	ipcMain.handle(IPC_SESSION.SNAPSHOT, () => currentActor?.getSnapshot() ?? null);
+	ipcMain.handle(IPC_SESSION.SNAPSHOT, (event) => {
+		assertTrustedRendererIpcSender(event);
+		return currentActor?.getSnapshot() ?? null;
+	});
 }
 function hasActiveInterviewSession() {
 	return currentActor?.getSnapshot().status === "active";
@@ -5182,30 +5204,49 @@ function quitAppFromOverlay() {
 }
 function registerOverlayIpc() {
 	ipcMain.handle("overlay:quit-app", (event) => {
-		if (!getOverlayWindowForSender(event.sender) || event.senderFrame !== event.sender.mainFrame) throw new Error("Only the active overlay may quit the app");
+		assertTrustedRendererIpcSender(event);
+		if (!getOverlayWindowForSender(event.sender)) throw new Error("Only the active overlay may quit the app");
 		quitAppFromOverlay();
 		return true;
 	});
 	ipcMain.on(IPC_OVERLAY.SET_IGNORE_MOUSE, (event, ignore, options) => {
-		const win = BrowserWindow.fromWebContents(event.sender);
+		if (!authorizeTrustedRendererFrame(event, BrowserWindow, { allowOverlay: true })) return;
+		const win = getOverlayWindowForSender(event.sender);
 		if (win && !win.isDestroyed()) {
-			if (getOverlayWindow()?.id === win.id && getCurrentOverlayInteractionMode() === "passive") {
+			if (getCurrentOverlayInteractionMode() === "passive") {
 				win.setIgnoreMouseEvents(true);
 				return;
 			}
-			win.setIgnoreMouseEvents(ignore, options);
+			win.setIgnoreMouseEvents(Boolean(ignore), options && typeof options === "object" ? { forward: Boolean(options.forward) } : void 0);
 		}
 	});
+	ipcMain.on(IPC_OVERLAY.SET_TYPING_FOCUS, (event, enabled) => {
+		if (!authorizeTrustedRendererFrame(event, BrowserWindow, { allowOverlay: true })) return;
+		const win = getOverlayWindowForSender(event.sender);
+		if (!win || win.isDestroyed()) return;
+		const allow = Boolean(enabled) && getCurrentOverlayInteractionMode() === "normal";
+		win.__cheaterAllowActivate = allow;
+		void Promise.resolve(globalThis.__CHEATER_WINDOW_STEALTH__?.enforceWindow?.(win, true)).then(() => {
+			if (allow && !win.isDestroyed() && getCurrentOverlayInteractionMode() === "normal") {
+				if (!win.isFocusable()) win.setFocusable(true);
+				win.focus();
+				win.webContents?.focus?.();
+			}
+		});
+	});
 	ipcMain.handle(IPC_OVERLAY.SET_CONTENT_PROTECTION, (event, enabled) => {
+		assertTrustedRendererIpcSender(event);
 		if (typeof enabled !== "boolean") throw new TypeError("Content protection state must be a boolean");
 		if (!getOverlayWindowForSender(event.sender)) throw new Error("Content protection can only be changed by the active Overlay window");
 		return setOverlayContentProtection(enabled);
 	});
 	ipcMain.handle(IPC_OVERLAY.GET_CONTENT_PROTECTION, (event) => {
+		assertTrustedRendererIpcSender(event);
 		if (!getOverlayWindowForSender(event.sender)) throw new Error("Content protection can only be read by the active Overlay window");
 		return getOverlayContentProtection();
 	});
 	ipcMain.handle(IPC_OVERLAY.CAPTURE_SCREEN, async (event) => {
+		if (!authorizeTrustedRendererFrame(event, BrowserWindow, { allowOverlay: true })) return null;
 		const senderWindowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
 		const overlayWin = getOverlayWindow();
 		const overlayWindowId = overlayWin && !overlayWin.isDestroyed() ? overlayWin.id : null;
@@ -5228,7 +5269,10 @@ function registerOverlayIpc() {
 			await new Promise((resolve) => setTimeout(resolve, 150));
 		}
 		try {
-			const { width, height } = screen.getPrimaryDisplay().size;
+			const targetDisplay = (overlayWin && !overlayWin.isDestroyed() ? screen.getDisplayMatching(overlayWin.getBounds()) : null)
+				?? screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+				?? screen.getPrimaryDisplay();
+			const { width, height } = targetDisplay.size;
 			const sources = await desktopCapturer.getSources({
 				types: ["screen"],
 				thumbnailSize: {
@@ -5237,7 +5281,10 @@ function registerOverlayIpc() {
 				}
 			});
 			if (sources.length === 0) return null;
-			let image = sources[0].thumbnail;
+			const matchedSource = (targetDisplay?.id !== void 0
+				? sources.find((src) => String(src.display_id) === String(targetDisplay.id))
+				: null) ?? sources[0];
+			let image = matchedSource.thumbnail;
 			const { width: imgW, height: imgH } = image.getSize();
 			if (Math.max(imgW, imgH) > MAX_CAPTURE_DIMENSION) {
 				const resizeOpts = imgW >= imgH ? { width: MAX_CAPTURE_DIMENSION } : { height: MAX_CAPTURE_DIMENSION };
@@ -5264,12 +5311,17 @@ function registerOverlayIpc() {
 				byteLength: selected.buffer.byteLength
 			};
 		} finally {
-			if (needsHide && overlayWin && !overlayWin.isDestroyed()) if (getCurrentOverlayInteractionMode() === "passive") showOverlayWindow("passive");
-			else overlayWin.show();
+			if (needsHide && overlayWin && !overlayWin.isDestroyed()) showOverlayWindow(getCurrentOverlayInteractionMode());
 		}
 	});
-	ipcMain.handle(IPC_OVERLAY.GET_INTERACTION_MODE, () => getCurrentOverlayInteractionMode());
-	ipcMain.handle(IPC_OVERLAY.GET_DISPLAY_METRICS, () => getOverlayDisplayMetrics());
+	ipcMain.handle(IPC_OVERLAY.GET_INTERACTION_MODE, (event) => {
+		assertTrustedRendererIpcSender(event);
+		return getCurrentOverlayInteractionMode();
+	});
+	ipcMain.handle(IPC_OVERLAY.GET_DISPLAY_METRICS, (event) => {
+		assertTrustedRendererIpcSender(event);
+		return getOverlayDisplayMetrics();
+	});
 }
 //#endregion
 //#region src/main/lib/core-graphics.ts
@@ -5607,16 +5659,20 @@ function resolveProbeFailure(probe) {
 	};
 }
 function registerPermissionIpc() {
-	ipcMain.handle(IPC_PERMISSION.GET_STATUS, () => {
+	ipcMain.handle(IPC_PERMISSION.GET_STATUS, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return getPermissionState();
 	});
-	ipcMain.handle(IPC_PERMISSION.REQUEST_MICROPHONE, async () => {
+	ipcMain.handle(IPC_PERMISSION.REQUEST_MICROPHONE, async (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return requestMicrophone();
 	});
-	ipcMain.handle(IPC_PERMISSION.REQUEST_SCREEN, async () => {
+	ipcMain.handle(IPC_PERMISSION.REQUEST_SCREEN, async (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return requestScreen();
 	});
-	ipcMain.handle(IPC_PERMISSION.PROBE_SIDECAR, async () => {
+	ipcMain.handle(IPC_PERMISSION.PROBE_SIDECAR, async (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		if (process.platform !== "darwin" && process.platform !== "win32") return {
 			ok: false,
 			micState: "ok",
@@ -5626,13 +5682,16 @@ function registerPermissionIpc() {
 		const { probeSidecar } = await import("./assets/sidecar-probe-Dgz5fcDb.js");
 		return probeSidecar({ devices: audioDevicesStore.getSelection() });
 	});
-	ipcMain.handle(IPC_PERMISSION.PREFLIGHT_INTERVIEW_CAPTURE, async () => {
+	ipcMain.handle(IPC_PERMISSION.PREFLIGHT_INTERVIEW_CAPTURE, async (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return preflightInterviewCapture();
 	});
-	ipcMain.handle(IPC_PERMISSION.OPEN_SCREEN_SETTINGS, async () => {
+	ipcMain.handle(IPC_PERMISSION.OPEN_SCREEN_SETTINGS, async (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		await openSystemSettings(SCREEN_SETTINGS_URLS);
 	});
-	ipcMain.handle(IPC_PERMISSION.OPEN_MIC_SETTINGS, async () => {
+	ipcMain.handle(IPC_PERMISSION.OPEN_MIC_SETTINGS, async (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		await openSystemSettings(MICROPHONE_SETTINGS_URLS);
 	});
 }
@@ -5650,6 +5709,9 @@ function getTheme() {
 * @param preference - The theme preference to set
 */
 function setTheme(preference) {
+	if (typeof preference !== "string" || !["system", "light", "dark"].includes(preference)) {
+		throw new TypeError(`Unsupported theme preference: ${String(preference)}`);
+	}
 	nativeTheme.themeSource = preference;
 	themeStore.set(preference);
 }
@@ -5664,10 +5726,12 @@ function applyStartupTheme() {
 * Register theme IPC handlers.
 */
 function registerThemeIpc() {
-	ipcMain.handle(IPC_THEME.GET, () => {
+	ipcMain.handle(IPC_THEME.GET, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return getTheme();
 	});
-	ipcMain.handle(IPC_THEME.SET, (_event, preference) => {
+	ipcMain.handle(IPC_THEME.SET, (event, preference) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		setTheme(preference);
 	});
 }
@@ -5831,13 +5895,16 @@ function cleanupUpdater() {
 * Register updater IPC handlers.
 */
 function registerUpdaterIpc() {
-	ipcMain.handle(IPC_UPDATER.CHECK, async () => {
+	ipcMain.handle(IPC_UPDATER.CHECK, async (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		return checkForUpdates();
 	});
-	ipcMain.handle(IPC_UPDATER.INSTALL, () => {
+	ipcMain.handle(IPC_UPDATER.INSTALL, (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		installUpdate();
 	});
-	ipcMain.handle(IPC_UPDATER.STATUS, () => {
+	ipcMain.handle(IPC_UPDATER.STATUS, (event) => {
+		assertTrustedRendererIpcSender(event);
 		return getUpdateStatus();
 	});
 }
@@ -5847,7 +5914,8 @@ function registerUpdaterIpc() {
 * Register window state IPC handlers
 */
 function registerWindowStateIpc() {
-	ipcMain.handle(IPC_WINDOW_STATE.RESET, () => {
+	ipcMain.handle(IPC_WINDOW_STATE.RESET, (event) => {
+		assertTrustedRendererIpcSender(event, { allowOverlay: false });
 		windowStateStore.reset();
 		return { success: true };
 	});

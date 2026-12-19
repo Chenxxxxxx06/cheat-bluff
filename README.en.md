@@ -27,9 +27,9 @@ Light and dark themes follow your system, and panes are resizable. Materials and
 
 ## Get started in three steps
 
-**① Download and install**
+**① Install or build from source**
 
-Go to **[Releases](https://github.com/Chenxxxxxx06/cheat-bluff/releases/latest)**, download `Cheat-Bluff-Setup-0.6.1-x64.exe`, and run it. Supports Windows 10 / 11 x64. The installer includes the application runtime and local OCR; no Node.js, Python setup or compilation is needed.
+Go to **[Releases](https://github.com/Chenxxxxxx06/cheat-bluff/releases/latest)** for the published Windows x64 installer, or build the latest `0.8.0` source checkout below. Supports Windows 10 / 11 x64.
 
 The installer is not currently signed with a trusted code-signing certificate, so Windows may show “Unknown publisher.” Download only from this repository's Releases and check the included SHA-256 file if needed.
 
@@ -44,7 +44,7 @@ Configure your own model connection in “AI 与本地数据”, create a prepar
 > **Starts empty. Configured by you.** No author credentials, accounts, knowledge base, interview history or shared model quota are included. Browsing and material management work without a model connection; AI answers require your own service. Live speech uses the DashScope WebSocket protocol.
 
 <details>
-<summary>Prefer running from source?</summary>
+<summary>Run or package 0.8.0 from source</summary>
 
 Requires Windows, Node.js 24 and npm:
 
@@ -59,15 +59,22 @@ npm start
 npm test
 npm run verify:public
 npm run package:dir
+npm run package:win
 ```
 
-The source repository does not include the large OCR runtime and models. Download the Release installer for bundled OCR. Application data is stored separately in `%APPDATA%/CheatBluff/`; it does not read the author's old data directory or other AI applications' login credentials.
+The source repository does not include the large OCR runtime and models. Prepare it separately with `tools/restore-ocr-runtime.ps1` if you need offline OCR for scanned documents or coding-problem pre-reading. Application data is stored separately in `%APPDATA%/CheatBluff/`; it does not read the author's old data directory or other AI applications' login credentials.
 
 </details>
 
-## What's new in 0.6.1
+## What's new in 0.8.0
 
-Apple-inspired grouped connection settings, more conversational project answers, and fixes for multi-part questions and unrelated project context.
+Upgrades over 0.6.1 focused on full-duplex realtime assistance, deep-dive continuity, and a cleaner modular architecture:
+
+- **Capture stealth protection**: Main window and realtime overlay default to Windows `WDA_EXCLUDEFROMCAPTURE`, with `Ctrl+Alt+I` to toggle click-through vs interactive mode.
+- **Full-duplex speculative pipeline & speech gating**: Live semantic trajectory tracking and knowledge hints while the interviewer speaks, `160ms` local PCM early endpointing, and dual-channel loudspeaker bleed / echo suppression.
+- **Three spoken lengths & one-click deep dive**: `Alt+1 / Alt+2 / Alt+3` (quick / standard / deep), `Alt+D` or card footer “继续深挖”, follow-up hot cache slots, and non-repeating deep-dive continuation.
+- **Offline PaddleOCR pre-reading & atomic persistence**: Optional screen frame-diff coding-problem pre-reading (when local OCR runtime is provided) and cross-platform atomic file writes (`writeFileAtomic`) across stores, settings, budgets, and indexes.
+- **Modular main-process refactor & dead-code cleanup**: Split monolithic modules into acyclic `utterance-trajectory.mjs`, `followup-hot-cache.mjs`, `speculative-engine.mjs`, and `realtime-audio-endpoint.mjs`. See [0.8.0 release notes](docs/releases/v0.8.0.md).
 
 ![Model connection settings — empty public profile](docs/images/settings-dark.jpg)
 
@@ -76,9 +83,7 @@ Apple-inspired grouped connection settings, more conversational project answers,
 - Import PDF/DOCX resumes, text PDFs, common source files, or a local folder. Code is read as text; it is not executed. Legacy DOC files need conversion to DOCX or PDF.
 - Importing saves extracted text locally. Click **AI distill** after configuring your own model, then review any personal-contribution cards before using them.
 - Reimport the same files after editing them. Unchanged content is reused; changed sources invalidate old cards and are distilled again. There is no automatic filesystem watching.
-- Scanned PDFs and images need the local OCR runtime. Release 0.6.1 includes it; a source checkout requires separate preparation. Poor scans may still need manual correction. Single-file imports are limited to 30 MB, and long materials may be truncated or require splitting.
-
-These changes are included in the 0.6.1 Windows installer. Configure your own model and import your own materials after installation.
+- Scanned PDFs and images need the local OCR runtime. Poor scans may still need manual correction. Single-file imports are limited to 30 MB, and long materials may be truncated or require splitting.
 
 ## Get your resume ready, too
 
@@ -95,8 +100,7 @@ A short guide to logo sizing, vector exports and LaTeX layout is planned.
 
 ## What's next
 
-- [ ] Make answers more conversational, with fewer stock phrases.
-- [ ] Keep fixing bugs and improve error messages and small usability details.
+- [ ] Keep refining conversational tone, error messages and small usability details.
 - [ ] Refine resolutions, display scaling and narrow-window layouts.
 - [ ] Improve knowledge deduplication, project ownership checks and citations.
 - [ ] Make model setup easier and support more compatible services.

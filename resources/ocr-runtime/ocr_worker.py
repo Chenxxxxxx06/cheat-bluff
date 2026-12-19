@@ -22,7 +22,8 @@ MAX_RENDER_DIMENSION = 12_000
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("input", type=pathlib.Path)
+    parser.add_argument("input", type=pathlib.Path, nargs="?")
+    parser.add_argument("--daemon", action="store_true", help="Run persistent JSONL OCR worker on stdin/stdout")
     parser.add_argument("--language", default="ch")
     parser.add_argument("--max-pages", type=int, default=MAX_PAGES)
     parser.add_argument("--pages", default="", help="Comma-separated one-based PDF pages to OCR")
@@ -92,9 +93,43 @@ def result_text(result: object) -> str:
     return "\n".join(lines)
 
 
+def extract_source_text(ocr: object, pdfium: object, source: pathlib.Path, raw_pages: str, max_pages: int) -> tuple[str, int]:
+    pages: list[str] = []
+    if source.suffix.lower() == ".pdf":
+        document = pdfium.PdfDocument(str(source))
+        try:
+            page_indexes = selected_pdf_pages(
+                raw_pages,
+                len(document),
+                min(MAX_PAGES, max(1, max_pages)),
+            )
+            for page_index in page_indexes:
+                page = document[page_index]
+                bitmap = page.render(scale=safe_render_scale(page))
+                try:
+                    image = bitmap.to_numpy()
+                    lines = [result_text(item) for item in ocr.predict(image)]
+                    text = "\n".join(value for value in lines if value).strip()
+                    pages.append(f"[第 {page_index + 1} 页]\n{text}")
+                finally:
+                    bitmap.close()
+                    page.close()
+        finally:
+            document.close()
+    else:
+        lines = [result_text(item) for item in ocr.predict(str(source))]
+        pages.append("\n".join(value for value in lines if value).strip())
+    text = "\n\n".join(pages).strip()
+    if len(text) > MAX_CHARACTERS:
+        raise RuntimeError("OCR output exceeds character limit.")
+    return text, len(pages)
+
+
 def main() -> int:
     args = parse_args()
-    source = args.input.resolve(strict=True)
+    if not args.daemon and args.input is None:
+        raise RuntimeError("Input path is required unless --daemon is set.")
+    source = args.input.resolve(strict=True) if args.input is not None else None
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
     os.environ.setdefault("PADDLE_PDX_CPU_NUM_THREADS", str(max(1, min(8, os.cpu_count() or 4))))
     # Paddle 3.3 currently fails on an OCRv5 PIR attribute through oneDNN on
@@ -127,35 +162,32 @@ def main() -> int:
         use_doc_unwarping=False,
         use_textline_orientation=False,
     )
-    pages: list[str] = []
-    if source.suffix.lower() == ".pdf":
-        document = pdfium.PdfDocument(str(source))
-        try:
-            page_indexes = selected_pdf_pages(
-                args.pages,
-                len(document),
-                min(MAX_PAGES, max(1, args.max_pages)),
-            )
-            for page_index in page_indexes:
-                page = document[page_index]
-                bitmap = page.render(scale=safe_render_scale(page))
-                try:
-                    image = bitmap.to_numpy()
-                    lines = [result_text(item) for item in ocr.predict(image)]
-                    text = "\n".join(value for value in lines if value).strip()
-                    pages.append(f"[第 {page_index + 1} 页]\n{text}")
-                finally:
-                    bitmap.close()
-                    page.close()
-        finally:
-            document.close()
-    else:
-        lines = [result_text(item) for item in ocr.predict(str(source))]
-        pages.append("\n".join(value for value in lines if value).strip())
-    text = "\n\n".join(pages).strip()
-    if len(text) > MAX_CHARACTERS:
-        raise RuntimeError("OCR output exceeds character limit.")
-    sys.stdout.write(json.dumps({"ok": True, "text": text, "pages": len(pages)}, ensure_ascii=False))
+    if args.daemon:
+        sys.stdout.write(json.dumps({"ok": True, "ready": True}, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        for raw_line in sys.stdin:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                req = json.loads(stripped)
+                if not isinstance(req, dict):
+                    raise RuntimeError("Invalid daemon OCR request.")
+                if req.get("action") == "shutdown":
+                    break
+                req_source = pathlib.Path(str(req.get("input", ""))).resolve(strict=True)
+                req_pages = str(req.get("pages", ""))
+                req_max_pages = int(req.get("max_pages", args.max_pages))
+                text, page_count = extract_source_text(ocr, pdfium, req_source, req_pages, req_max_pages)
+                sys.stdout.write(json.dumps({"ok": True, "text": text, "pages": page_count}, ensure_ascii=False) + "\n")
+            except Exception as req_error:
+                sys.stdout.write(json.dumps({"ok": False, "error": str(req_error)[:1000]}, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        return 0
+
+    assert source is not None
+    text, page_count = extract_source_text(ocr, pdfium, source, args.pages, args.max_pages)
+    sys.stdout.write(json.dumps({"ok": True, "text": text, "pages": page_count}, ensure_ascii=False))
     return 0
 
 

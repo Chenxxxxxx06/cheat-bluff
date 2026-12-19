@@ -36,18 +36,22 @@ export function buildInterviewExportHtml(interview) {
   </body></html>`;
 }
 
-export function authorizeRecordExport(event, BrowserWindow) {
-  const frame = event.senderFrame;
-  const main = event.sender?.mainFrame;
+export function authorizeTrustedRendererFrame(event, BrowserWindow, { allowOverlay = false } = {}) {
+  const frame = event?.senderFrame;
+  const main = event?.sender?.mainFrame;
   if (!frame || !main || frame.processId !== main.processId || frame.routingId !== main.routingId) return false;
   const window = BrowserWindow.fromWebContents(event.sender);
   if (!window || window.isDestroyed()) return false;
   try {
-    const url = new URL(frame.url);
-    if (url.hash.startsWith("#/overlay")) return false;
+    const url = new URL(frame.url ?? event.sender?.getURL?.() ?? "");
+    if (!allowOverlay && url.hash.startsWith("#/overlay")) return false;
     return (url.protocol === "cheater:" && url.hostname === "localhost")
       || (Boolean(process.env.ELECTRON_RENDERER_URL) && url.origin === new URL(process.env.ELECTRON_RENDERER_URL).origin);
   } catch { return false; }
+}
+
+export function authorizeRecordExport(event, BrowserWindow) {
+  return authorizeTrustedRendererFrame(event, BrowserWindow, { allowOverlay: false });
 }
 
 export function registerInterviewExportIpc({ ipcMain, BrowserWindow, dialog, store }) {
@@ -64,7 +68,7 @@ export function registerInterviewExportIpc({ ipcMain, BrowserWindow, dialog, sto
       const snapshot = structuredClone(interview);
       const name = (snapshot.title || "面试记录").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").slice(0, 70);
       const result = await dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender), {
-        title: "导出面试记录与复盘", defaultPath: `Cheater-${name}.pdf`,
+        title: "导出面试记录与复盘", defaultPath: `CheatBluff-${name}.pdf`,
         filters: [{ name: "PDF 文档", extensions: ["pdf"] }], properties: ["showOverwriteConfirmation"],
       });
       if (result.canceled || !result.filePath) return { canceled: true };
@@ -73,7 +77,7 @@ export function registerInterviewExportIpc({ ipcMain, BrowserWindow, dialog, sto
       await printWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(buildInterviewExportHtml(snapshot))}`);
       const pdf = await printWindow.webContents.printToPDF({ pageSize: "A4", printBackground: true, preferCSSPageSize: true,
         displayHeaderFooter: true, headerTemplate: "<span></span>",
-        footerTemplate: '<div style="font-size:8px;color:#607080;text-align:center;width:100%">Cheater · <span class="pageNumber"></span> / <span class="totalPages"></span></div>' });
+        footerTemplate: '<div style="font-size:8px;color:#607080;text-align:center;width:100%">Cheat Bluff · <span class="pageNumber"></span> / <span class="totalPages"></span></div>' });
       await writeFile(result.filePath, pdf);
       return { canceled: false };
     } finally {

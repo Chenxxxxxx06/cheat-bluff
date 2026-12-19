@@ -14,23 +14,39 @@ export function createQwenAiService(settingsStore, options = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("A fetch implementation is required");
 
   return {
-    async complete({ messages, image = null, maxTokens = null, temperature = 0.25, onDelta = null, signal = null } = {}) {
+    async complete({ messages, image = null, tier = "standard", maxTokens = null, temperature = 0.25, onDelta = null, signal = null } = {}) {
       const credentials = settingsStore.getCredentials();
-      const model = image ? credentials.visionModel : credentials.textModel;
-      const providerMessages = attachImage(messages, image);
-      const request = {
+      const useFastModel = !image && tier === "fast" && Boolean(credentials.fastTextModel) && credentials.fastTextModel !== credentials.textModel;
+      const model = image
+        ? credentials.visionModel
+        : (useFastModel ? credentials.fastTextModel : credentials.textModel);
+      const resolvedMaxTokens = maxTokens === 0
+        ? 0
+        : (maxTokens ?? (credentials.maxAnswerTokens === 0 ? 0 : (credentials.maxAnswerTokens ?? 1400)));
+      const makeRequest = (targetModel) => ({
         fetchImpl,
         timeoutMs,
         credentials,
-        model,
-        messages: providerMessages,
-        maxTokens: maxTokens ?? credentials.maxAnswerTokens ?? 1400,
+        model: targetModel,
+        messages: attachImage(messages, image),
+        maxTokens: resolvedMaxTokens,
         temperature,
+        disableThinking: !image
+          && isDashScopeBaseUrl(credentials.baseUrl)
+          && /^qwen(?:3|-(?:plus|turbo|flash|max))/i.test(String(targetModel ?? "")),
         signal,
-      };
-      return typeof onDelta === "function"
-        ? requestChatCompletionStream({ ...request, onDelta })
-        : requestChatCompletion(request);
+      });
+      const execute = (req) => (typeof onDelta === "function"
+        ? requestChatCompletionStream({ ...req, onDelta })
+        : requestChatCompletion(req));
+      try {
+        return await execute(makeRequest(model));
+      } catch (err) {
+        if (useFastModel && (err?.status === 429 || err?.status === 403 || err?.status === 404)) {
+          return execute(makeRequest(credentials.textModel));
+        }
+        throw err;
+      }
     },
 
     async embed(texts, options = {}) {
@@ -91,7 +107,10 @@ export function createQwenAiService(settingsStore, options = {}) {
       const settings = settingsStore.getPublicSettings();
       return {
         maxAnswerTokens: settings.maxAnswerTokens,
+        unlimitedTokens: settings.maxAnswerTokens === 0,
         autoAnswerCooldownMs: settings.autoAnswerCooldownMs,
+        interviewerOnlyAudio: settings.interviewerOnlyAudio !== false,
+        embeddingModel: settings.embeddingModel,
       };
     },
   };
@@ -107,7 +126,103 @@ export function createUnavailableAiService() {
   };
 }
 
-async function requestChatCompletion({ fetchImpl, timeoutMs, credentials, model, messages, maxTokens, temperature, signal }) {
+function isDashScopeBaseUrl(baseUrl) {
+  try {
+    const host = new URL(String(baseUrl ?? "")).hostname.toLowerCase();
+    return host === "aliyuncs.com" || host.endsWith(".aliyuncs.com");
+  } catch {
+    return String(baseUrl ?? "").toLowerCase().includes("aliyuncs.com");
+  }
+}
+
+function buildChatCompletionBody({ model, messages, stream, maxTokens, temperature, disableThinking }) {
+  const modelId = String(model ?? "").trim();
+  const isOpenAiReasoning = /^(?:o1|o3|o4)(?:[-_.]|$)/i.test(modelId);
+  const usesMaxCompletionTokens = isOpenAiReasoning || /^gpt-5(?:[-_.]|$)/i.test(modelId);
+  const hasTokenCap = Number.isInteger(maxTokens) && maxTokens > 0;
+  return {
+    model,
+    messages,
+    stream,
+    ...(hasTokenCap
+      ? (usesMaxCompletionTokens ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens })
+      : {}),
+    ...(!isOpenAiReasoning && Number.isFinite(temperature) ? { temperature } : {}),
+    ...(disableThinking ? { enable_thinking: false } : {}),
+  };
+}
+
+export function stripModelThinkingBlocks(value) {
+  const raw = String(value ?? "");
+  if (!raw.includes("<think>")) return raw;
+  return raw.replace(/<think>[\s\S]*?<\/think>\s*/giu, "");
+}
+
+export function createThinkingTagStreamFilter() {
+  const OPEN_TAG = "<think>";
+  const CLOSE_TAG = "</think>";
+  let decidedStart = false;
+  let insideThink = false;
+  let carry = "";
+
+  return {
+    push(chunk) {
+      const text = String(chunk ?? "");
+      if (!text) return "";
+      if (!decidedStart && !insideThink) {
+        carry += text;
+        const trimmedLead = carry.replace(/^\s+/u, "");
+        if (!trimmedLead) return "";
+        const lowerLead = trimmedLead.toLowerCase();
+        if (OPEN_TAG.startsWith(lowerLead) && lowerLead.length < OPEN_TAG.length) {
+          return "";
+        }
+        if (lowerLead.startsWith(OPEN_TAG)) {
+          decidedStart = true;
+          insideThink = true;
+          carry = trimmedLead.slice(OPEN_TAG.length);
+        } else {
+          decidedStart = true;
+          const out = carry;
+          carry = "";
+          return out;
+        }
+      } else if (insideThink) {
+        carry += text;
+      } else {
+        return text;
+      }
+
+      if (insideThink) {
+        const closeIdx = carry.toLowerCase().indexOf(CLOSE_TAG);
+        if (closeIdx === -1) {
+          // Retain only trailing suffix that could partially match </think>
+          if (carry.length > CLOSE_TAG.length) {
+            carry = carry.slice(-(CLOSE_TAG.length - 1));
+          }
+          return "";
+        }
+        insideThink = false;
+        const afterClose = carry.slice(closeIdx + CLOSE_TAG.length).replace(/^\s+/u, "");
+        carry = "";
+        return afterClose;
+      }
+      return "";
+    },
+    flush() {
+      if (insideThink) {
+        carry = "";
+        insideThink = false;
+        return "";
+      }
+      const out = carry;
+      carry = "";
+      return out;
+    },
+  };
+}
+
+async function requestChatCompletion({ fetchImpl, timeoutMs, credentials, model, messages, maxTokens, temperature, disableThinking = false, signal }) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener?.("abort", abort, { once: true });
@@ -121,18 +236,19 @@ async function requestChatCompletion({ fetchImpl, timeoutMs, credentials, model,
         Authorization: `Bearer ${credentials.apiKey}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
+      body: JSON.stringify(buildChatCompletionBody({
         model,
         messages,
         stream: false,
-        max_tokens: maxTokens,
+        maxTokens,
         temperature,
-      }),
+        disableThinking,
+      })),
       signal: controller.signal,
     });
     const payload = await readJsonResponse(response);
     if (!response.ok) throw providerHttpError(response.status, payload);
-    const content = normalizeContent(payload?.choices?.[0]?.message?.content);
+    const content = stripModelThinkingBlocks(normalizeContent(payload?.choices?.[0]?.message?.content)).trim();
     if (!content) throw new AiServiceError("AI 服务返回了空内容。", { code: "ai_empty_response" });
     return content;
   } catch (error) {
@@ -150,7 +266,7 @@ async function requestChatCompletion({ fetchImpl, timeoutMs, credentials, model,
   }
 }
 
-async function requestChatCompletionStream({ fetchImpl, timeoutMs, credentials, model, messages, maxTokens, temperature, onDelta, signal }) {
+async function requestChatCompletionStream({ fetchImpl, timeoutMs, credentials, model, messages, maxTokens, temperature, disableThinking = false, onDelta, signal }) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener?.("abort", abort, { once: true });
@@ -162,7 +278,14 @@ async function requestChatCompletionStream({ fetchImpl, timeoutMs, credentials, 
     response = await fetchImpl(`${credentials.baseUrl}/chat/completions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${credentials.apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model, messages, stream: true, max_tokens: maxTokens, temperature }),
+      body: JSON.stringify(buildChatCompletionBody({
+        model,
+        messages,
+        stream: true,
+        maxTokens,
+        temperature,
+        disableThinking,
+      })),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -172,10 +295,17 @@ async function requestChatCompletionStream({ fetchImpl, timeoutMs, credentials, 
     if (!response.body) throw new AiServiceError("AI 服务没有返回流式响应。", { code: "ai_missing_stream" });
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: false });
+    const thinkFilter = createThinkingTagStreamFilter();
     let pending = "";
     let result = "";
     let totalBytes = 0;
     let streamCompleted = false;
+    const emitVisibleDelta = (visibleDelta) => {
+      if (!visibleDelta) return;
+      result += visibleDelta;
+      if (result.length > 2_000_000) throw new AiServiceError("AI 流式响应过大。", { code: "ai_stream_too_large" });
+      onDelta(visibleDelta);
+    };
     const consumeLine = (rawLine) => {
       const line = rawLine.trim();
       if (!line.startsWith("data:")) return;
@@ -196,9 +326,7 @@ async function requestChatCompletionStream({ fetchImpl, timeoutMs, credentials, 
       const rawContent = item?.choices?.[0]?.delta?.content;
       const delta = typeof rawContent === "string" ? rawContent : normalizeContent(rawContent);
       if (!delta) return;
-      result += delta;
-      if (result.length > 2_000_000) throw new AiServiceError("AI 流式响应过大。", { code: "ai_stream_too_large" });
-      onDelta(delta);
+      emitVisibleDelta(thinkFilter.push(delta));
     };
     try {
       while (true) {
@@ -217,6 +345,7 @@ async function requestChatCompletionStream({ fetchImpl, timeoutMs, credentials, 
       }
       pending += decoder.decode();
       if (pending.trim()) consumeLine(pending);
+      emitVisibleDelta(thinkFilter.flush());
     } finally {
       reader.releaseLock();
     }
@@ -315,5 +444,11 @@ function normalizeContent(content) {
 }
 
 function cleanProviderMessage(value) {
-  return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 240) : "";
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:sk-[A-Za-z0-9._-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,})\b/gi, "[REDACTED_KEY]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
 }

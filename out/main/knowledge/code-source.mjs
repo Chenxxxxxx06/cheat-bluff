@@ -5,6 +5,9 @@ const MAX_FILES = 180;
 const MAX_FILE_CHARACTERS = 80_000;
 const MAX_TOTAL_CHARACTERS = 2_500_000;
 const FETCH_CONCURRENCY = 6;
+const GITHUB_FETCH_TIMEOUT_MS = 20_000;
+const MAX_GITHUB_JSON_BYTES = 8 * 1024 * 1024;
+const MAX_GITHUB_BLOB_BYTES = MAX_FILE_CHARACTERS * 4;
 const CODE_EXTENSIONS = new Set([
   ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte", ".py", ".java", ".kt", ".kts", ".go", ".rs",
   ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php", ".rb", ".swift", ".scala", ".sh", ".ps1", ".sql", ".graphql",
@@ -72,7 +75,7 @@ export function buildCodeEvidenceDocument({ name = "代码仓库", files, reposi
 }
 
 export async function fetchGitHubRepository(input, options = {}) {
-  const parsed = parseGitHubRepositoryUrl(input.url);
+  const parsed = parseGitHubRepositoryUrl(input?.url ?? input?.repoUrl);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持 GitHub 获取。 ");
   const headers = {
@@ -81,9 +84,9 @@ export async function fetchGitHubRepository(input, options = {}) {
     "X-GitHub-Api-Version": "2022-11-28",
     ...(input.token ? { Authorization: `Bearer ${input.token}` } : {}),
   };
-  const repository = await fetchJson(fetchImpl, `https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, headers);
+  const repository = await fetchJson(fetchImpl, `https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, headers, options);
   const ref = String(input.ref ?? repository.default_branch ?? "main").slice(0, 200);
-  const tree = await fetchJson(fetchImpl, `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`, headers);
+  const tree = await fetchJson(fetchImpl, `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`, headers, options);
   if (tree.truncated) throw new Error("GitHub 仓库目录过大，API 返回了截断结果；请指定更小的代码来源。");
   const entries = (tree.tree ?? [])
     .filter((entry) => entry.type === "blob" && entry.size <= MAX_FILE_CHARACTERS * 4)
@@ -91,9 +94,13 @@ export async function fetchGitHubRepository(input, options = {}) {
     .filter((entry) => isSupportedCodePath(entry.path) && !SKIPPED_PATH.test(entry.path))
     .slice(0, MAX_FILES);
   const files = await mapConcurrent(entries, FETCH_CONCURRENCY, async (entry) => {
-    const response = await fetchImpl(entry.url, { headers: { ...headers, Accept: "application/vnd.github.raw+json" } });
+    const response = await fetchWithTimeout(fetchImpl, entry.url, {
+      headers: { ...headers, Accept: "application/vnd.github.raw+json" },
+      timeoutMs: options.timeoutMs ?? GITHUB_FETCH_TIMEOUT_MS,
+      signal: options.signal,
+    });
     if (!response.ok) throw new Error(`GitHub 文件获取失败（HTTP ${response.status}）：${entry.path}`);
-    const content = await response.text();
+    const content = await readBoundedResponseText(response, MAX_GITHUB_BLOB_BYTES, `GitHub 文件 ${entry.path}`);
     return { path: entry.path, content };
   });
   return buildCodeEvidenceDocument({
@@ -187,13 +194,77 @@ function addLimited(items, value, limit) {
   if (value && items.length < limit && !items.includes(value)) items.push(value);
 }
 
-async function fetchJson(fetchImpl, url, headers) {
-  const response = await fetchImpl(url, { headers });
+function redactGitHubSecrets(value) {
+  return String(value ?? "")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9._-]{8,})\b/gi, "[REDACTED_KEY]")
+    .replace(/([?&](?:access_token|token)=)[^&\s]+/gi, "$1[REDACTED]");
+}
+
+async function fetchWithTimeout(fetchImpl, url, { headers, timeoutMs = GITHUB_FETCH_TIMEOUT_MS, signal = null } = {}) {
+  const timeoutSignal = AbortSignal.timeout(Math.max(100, timeoutMs));
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  try {
+    return await fetchImpl(url, { headers, redirect: "error", signal: combinedSignal });
+  } catch (error) {
+    if (error?.name === "TimeoutError" || (!signal?.aborted && timeoutSignal.aborted)) {
+      throw new Error("GitHub 仓库请求超时，请检查网络连接后重试。");
+    }
+    const rawMsg = error?.message ?? String(error);
+    const safeMsg = redactGitHubSecrets(rawMsg);
+    if (safeMsg !== rawMsg) {
+      const sanitized = new Error(safeMsg);
+      sanitized.name = error?.name || "Error";
+      throw sanitized;
+    }
+    throw error;
+  }
+}
+
+async function readBoundedResponseText(response, maxBytes, label = "GitHub 响应") {
+  const declared = Number(response.headers?.get?.("content-length") ?? 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel?.().catch(() => {});
+    throw new Error(`${label}体积超过安全限制。`);
+  }
+  if (!response.body?.getReader) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error(`${label}体积超过安全限制。`);
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`${label}体积超过安全限制。`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function fetchJson(fetchImpl, url, headers, options = {}) {
+  const response = await fetchWithTimeout(fetchImpl, url, {
+    headers,
+    timeoutMs: options.timeoutMs ?? GITHUB_FETCH_TIMEOUT_MS,
+    signal: options.signal,
+  });
+  const text = await readBoundedResponseText(response, MAX_GITHUB_JSON_BYTES, "GitHub API 响应");
   if (!response.ok) {
-    const detail = String(await response.text()).slice(0, 240);
+    const detail = redactGitHubSecrets(text).slice(0, 240);
     throw new Error(`GitHub API 请求失败（HTTP ${response.status}）：${detail || "请检查仓库权限或访问频率"}`);
   }
-  return response.json();
+  return JSON.parse(text);
 }
 
 async function mapConcurrent(items, concurrency, worker) {

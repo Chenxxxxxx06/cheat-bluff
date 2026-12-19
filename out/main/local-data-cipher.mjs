@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile } from "node:fs/promises";
+import { writeFileAtomic } from "./atomic-file.mjs";
 
 const MAGIC = Buffer.from("CHEATER-ENC-1\n", "utf8");
 const KEY_BYTES = 32;
@@ -29,13 +29,10 @@ export class LocalDataCipher {
       if (error?.code !== "ENOENT") throw error;
       this.key = randomBytes(KEY_BYTES);
       const protectedKey = await encryptProtected(this.safeStorage, this.key.toString("base64"));
-      await mkdir(dirname(this.keyFilePath), { recursive: true });
-      const temporaryPath = `${this.keyFilePath}.${process.pid}.tmp`;
-      await writeFile(temporaryPath, `${JSON.stringify({ version: 1, protectedKey })}\n`, {
+      await writeFileAtomic(this.keyFilePath, `${JSON.stringify({ version: 1, protectedKey })}\n`, {
         encoding: "utf8",
         mode: 0o600,
       });
-      await rename(temporaryPath, this.keyFilePath);
     }
     return this;
   }

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { writeFileAtomic } from "../atomic-file.mjs";
 import { analyzeCandidateMaterial } from "../knowledge/material-analysis.mjs";
 
 const LEGAL_VERSION = "2026-03-11";
@@ -128,11 +129,8 @@ export class ReplicaDataStore {
 
   async save() {
     const operation = this.writeQueue.catch(() => undefined).then(async () => {
-      await mkdir(this.dataDirectory, { recursive: true });
-      const temporaryPath = `${this.filePath}.${process.pid}.tmp`;
       const serialized = `${JSON.stringify(this.state, null, 2)}\n`;
-      await writeFile(temporaryPath, this.cipher ? this.cipher.encryptText(serialized) : serialized, { mode: 0o600 });
-      await rename(temporaryPath, this.filePath);
+      await writeFileAtomic(this.filePath, this.cipher ? this.cipher.encryptText(serialized) : serialized, { mode: 0o600 });
     });
     this.writeQueue = operation.catch(() => undefined);
     return operation;
@@ -180,13 +178,20 @@ export class ReplicaDataStore {
     };
   }
 
+  defaultPersonalProfileId() {
+    const lib = this.state.personalLibrary;
+    const active = lib?.profiles?.find((p) => p.id === lib.activeProfileId);
+    if (active && active.role !== "shared_bagu") return active.id;
+    return lib?.profiles?.find((p) => p.role !== "shared_bagu")?.id ?? active?.id ?? null;
+  }
+
   newWorkspace(input = {}) {
     const timestamp = now();
     const id = randomUUID();
     const workspace = {
       id,
       roleTrackId: typeof input.roleTrackId === "string" ? input.roleTrackId : null,
-      personalProfileId: input.personalProfileId ?? this.state.personalLibrary?.activeProfileId ?? null,
+      personalProfileId: input.personalProfileId ?? this.defaultPersonalProfileId(),
       name: cleanName(input.name, `面试准备 · ${new Date(timestamp).toLocaleDateString('zh-CN',{month:'2-digit',day:'2-digit'})} · ${this.state.workspaces.length+1}`),
       createdAt: timestamp,
       updatedAt: timestamp,
@@ -252,8 +257,8 @@ export class ReplicaDataStore {
       id: randomUUID(),
       workspaceId: input.workspaceId ?? null,
       personalProfileId: input.workspaceId
-        ? this.state.workspaces.find(item => item.id === input.workspaceId)?.personalProfileId ?? null
-        : this.state.personalLibrary?.activeProfileId ?? null,
+        ? this.state.workspaces.find(item => item.id === input.workspaceId)?.personalProfileId ?? this.defaultPersonalProfileId()
+        : this.defaultPersonalProfileId(),
       title: cleanName(input.title, "实时面试"),
       language: cleanName(input.fallbackLanguage, "zh-CN"),
       status: "in_progress",

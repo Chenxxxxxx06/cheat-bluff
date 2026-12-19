@@ -265,7 +265,7 @@ function isAsrTranscriptPayload(value) {
 	]) && (value.channel === "left" || value.channel === "right") && typeof value.text === "string" && typeof value.isFinal === "boolean" && (value.itemId === void 0 || isNonEmptyString(value.itemId)) && (value.audioStartMs === void 0 || isNonNegativeInteger(value.audioStartMs)) && (value.audioEndMs === void 0 || isNonNegativeInteger(value.audioEndMs));
 }
 function isAnswerHintPayload(value) {
-	return isRecord(value) && hasOnlyKeys(value, ["requestId", "turnId", "revisionId", "text", "kind", "confidence", "answerLength"]) && isUuid(value.requestId) && isNonEmptyString(value.turnId) && isPositiveInteger(value.revisionId) && isNonEmptyString(value.text) && (value.kind === void 0 || isStringMember(value.kind, ANSWER_HINT_KINDS)) && (value.confidence === void 0 || isUnitLevel(value.confidence)) && (value.answerLength === void 0 || isStringMember(value.answerLength, ANSWER_LENGTHS));
+	return isRecord(value) && hasOnlyKeys(value, ["requestId", "turnId", "revisionId", "text", "kind", "confidence", "answerLength", "stage", "intent", "strategy", "scope", "cues"]) && isUuid(value.requestId) && isNonEmptyString(value.turnId) && isPositiveInteger(value.revisionId) && isNonEmptyString(value.text) && (value.kind === void 0 || isStringMember(value.kind, ANSWER_HINT_KINDS)) && (value.confidence === void 0 || isUnitLevel(value.confidence)) && (value.answerLength === void 0 || isStringMember(value.answerLength, ANSWER_LENGTHS)) && (value.stage === void 0 || value.stage === "radar" || value.stage === "draft" || value.stage === "ready") && (value.intent === void 0 || isNonEmptyString(value.intent)) && (value.strategy === void 0 || isNonEmptyString(value.strategy)) && (value.scope === void 0 || isNonEmptyString(value.scope)) && (value.cues === void 0 || Array.isArray(value.cues) && value.cues.length <= 4 && value.cues.every(isNonEmptyString));
 }
 function isAudioLevelPayload(value) {
 	return isRecord(value) && hasOnlyKeys(value, ["microphone", "systemAudio", "timestamp"]) && isAudioLevelChannel(value.microphone) && isAudioLevelChannel(value.systemAudio) && isNonNegativeInteger(value.timestamp);
@@ -349,8 +349,10 @@ function isAnswerFinishPayload(value) {
 		"requestId",
 		"status",
 		"error",
-		"answerSource"
-	]) && isUuid(value.requestId) && isStringMember(value.status, ANSWER_FINISH_STATUSES) && (value.error === void 0 || typeof value.error === "string") && (value.answerSource === void 0 || ["model", "verified_fundamentals_card", "verified_personal_knowledge_card", "verified_contribution_boundary", "grounded_project_selection", "grounded_evidence_fallback", "grounded_evidence_unavailable"].includes(value.answerSource));
+		"answerSource",
+		"answerLength",
+		"nextFollowUps"
+	]) && isUuid(value.requestId) && isStringMember(value.status, ANSWER_FINISH_STATUSES) && (value.error === void 0 || typeof value.error === "string") && (value.answerSource === void 0 || ["model", "speculative_model", "verified_fundamentals_card", "verified_personal_knowledge_card", "verified_contribution_boundary", "personal_background_unconfirmed", "grounded_project_selection", "grounded_hybrid_direct", "grounded_multipart_answer", "grounded_evidence_fallback", "grounded_evidence_unavailable", "followup_hot_slot", "screen_ocr_fast_code"].includes(value.answerSource)) && (value.answerLength === void 0 || isStringMember(value.answerLength, ANSWER_LENGTHS)) && (value.nextFollowUps === void 0 || Array.isArray(value.nextFollowUps) && value.nextFollowUps.length <= 4 && value.nextFollowUps.every(isNonEmptyString));
 }
 function isInterviewPhysicalConnectionIdentity(value) {
 	return isRecord(value) && hasOnlyKeys(value, [
@@ -444,6 +446,7 @@ var IPC_FILES = {
 };
 var IPC_OVERLAY = {
 	SET_IGNORE_MOUSE: "overlay:set-ignore-mouse",
+	SET_TYPING_FOCUS: "overlay:set-typing-focus",
 	SET_CONTENT_PROTECTION: "overlay:set-content-protection",
 	GET_CONTENT_PROTECTION: "overlay:get-content-protection",
 	CAPTURE_SCREEN: "overlay:capture-screen",
@@ -484,7 +487,6 @@ var IPC_WINDOW = {
 	FULLSCREEN_CHANGE: "window:fullscreen-change"
 };
 var IPC_WINDOW_STATE = { RESET: "window-state:reset" };
-[...Array.from({ length: 24 }, (_, index) => `F${index + 1}`)];
 //#endregion
 //#region src/preload/window-api.ts
 function createWindowAPI(deps) {
@@ -561,6 +563,9 @@ var overlayAPI = {
 	setIgnoreMouse: (ignore, options) => {
 		ipcRenderer.send(IPC_OVERLAY.SET_IGNORE_MOUSE, ignore, options);
 	},
+	setTypingFocus: (enabled) => {
+		ipcRenderer.send(IPC_OVERLAY.SET_TYPING_FOCUS, Boolean(enabled));
+	},
 	setContentProtection: (enabled) => ipcRenderer.invoke(IPC_OVERLAY.SET_CONTENT_PROTECTION, enabled),
 	getContentProtection: () => ipcRenderer.invoke(IPC_OVERLAY.GET_CONTENT_PROTECTION),
 	captureScreen: () => ipcRenderer.invoke(IPC_OVERLAY.CAPTURE_SCREEN),
@@ -620,6 +625,7 @@ var api = {
 	auth: authAPI,
 	aiSettings: aiSettingsAPI,
 	personalLibrary: { invoke: (action, input) => ipcRenderer.invoke("personal-library:invoke", action, input) },
+	studyCoach: { invoke: (action, input) => ipcRenderer.invoke("study-coach:invoke", action, input) },
 	interviewWorkflow: { invoke: (action, input) => ipcRenderer.invoke("interview-workflow:invoke", action, input) },
 	interviewBudget: { invoke: (action, input) => ipcRenderer.invoke("interview-budget:invoke", action, input) },
 	interviewRecords: { exportPdf: (id) => ipcRenderer.invoke("interview-records:export-pdf", id) },
@@ -629,6 +635,15 @@ var api = {
 	locale: localeAPI,
 	files: filesAPI,
 	overlay: overlayAPI,
+	stealth: {
+		get: () => ipcRenderer.invoke("window-stealth:get"),
+		set: (enabled) => ipcRenderer.invoke("window-stealth:set", Boolean(enabled)),
+		onChanged: (handler) => {
+			const listener = (_event, payload) => handler(payload);
+			ipcRenderer.on("window-stealth:changed", listener);
+			return () => ipcRenderer.off("window-stealth:changed", listener);
+		}
+	},
 	permission: {
 		getStatus: () => ipcRenderer.invoke(IPC_PERMISSION.GET_STATUS),
 		requestMicrophone: () => ipcRenderer.invoke(IPC_PERMISSION.REQUEST_MICROPHONE),

@@ -426,6 +426,7 @@ var rt = `normal`,
     },
     { accelerator: `Control+Alt+Q`, action: `end_session` },
     { accelerator: `Control+Alt+X`, action: `toggle_auto_answer` },
+    { accelerator: `Control+Alt+C`, action: `cancel_answer` },
     { accelerator: `Control+Alt+1`, action: `ask_transcript_1` },
     { accelerator: `Control+Alt+2`, action: `ask_transcript_2` },
     { accelerator: `Control+Alt+3`, action: `ask_transcript_3` },
@@ -449,6 +450,7 @@ var rt = `normal`,
     `end_session`,
     `quit_app`,
     `toggle_auto_answer`,
+    `cancel_answer`,
     `ask_transcript_1`,
     `ask_transcript_2`,
     `ask_transcript_3`,
@@ -142900,6 +142902,7 @@ function Z5(e) {
   if (e === `end_session`) return `结束面试（再按一次确认）`;
   if (e === `quit_app`) return `直接退出软件`;
   if (e === `toggle_auto_answer`) return Sk();
+  if (e === `cancel_answer`) return `中断当前回答 / 预生成`;
   if (e === `scroll_answer_up`) return AD();
   if (e === `scroll_answer_down`) return jD();
   if (e.startsWith(`ask_transcript_`)) return `${ND()} ${e.slice(15)}`;
@@ -153842,7 +153845,7 @@ var kBr = rx(`/onboard`)({ component: OBr }),
     messages: [],
     pendingMediaTranscript: null,
     pendingMicTranscript: null,
-    showMicTranscript: !0,
+    showMicTranscript: !1,
   };
 function E9(e) {
   let t = e?.trim() ?? ``;
@@ -154210,6 +154213,9 @@ var YBr = {
     settingsError: null,
     asrStatus: null,
     fastHint: null,
+    speculativeHint: null,
+    suppressedTurnId: null,
+    activeMediaTurnId: null,
     currentRequestId: null,
     currentAssistantMessageId: null,
     promptText: ``,
@@ -154250,7 +154256,10 @@ var YBr = {
           e((e) => ({ includeScreenshot: !e.includeScreenshot })),
         setAutomationMode: (n) => {
           if(!['auto','manual'].includes(n))return;
-          lVr(e,t);e({automationMode:n});$Br(n,t().answerLength,e);
+          lVr(e,t);
+          const curHint=t().speculativeHint;
+          const clearDraft=n==='manual'&&curHint&&(curHint.confidence??0)>=0.75&&(curHint.confidence??0)<0.88;
+          e({automationMode:n,...(clearDraft?{speculativeHint:null}:{})});$Br(n,t().answerLength,e);
         },
         setAnswerLength: (n) => {
           if(!CheaterAnswerLengths.includes(n))return;
@@ -154270,6 +154279,7 @@ var YBr = {
           }
           let a = r?.includeScreenshot ?? i.includeScreenshot,
             o = r?.useLatestMediaTranscript ?? !0,
+            reqLen = [`quick`, `standard`, `deep`].includes(r?.answerLength) ? r.answerLength : i.answerLength,
             s = ZBr(),
             c = null;
           try {
@@ -154277,16 +154287,21 @@ var YBr = {
               status: a ? `capturing` : `streaming`,
               error: null,
               fastHint: null,
+              speculativeHint: null,
+              suppressedTurnId: null,
               currentRequestId: s,
               currentAssistantMessageId: null,
+              activeRequestLength: reqLen,
             });
-            let t = tVr(i.interviewId);
+            let sig = tVr(i.interviewId);
             if (a) {
               let e = await window.api?.overlay?.captureScreen?.();
-              if ((V9(t), !e)) throw new U9(H9(`screenshot_capture_failed`));
+              if ((V9(sig), P9.has(s) || t().currentRequestId !== s)) return;
+              if (!e) throw new U9(H9(`screenshot_capture_failed`));
               c = QBr(e);
             }
-            (V9(t),
+            if (P9.has(s) || t().currentRequestId !== s) return;
+            (V9(sig),
               e((e) =>
                 e.currentRequestId === s ? { status: `streaming` } : {},
               ),
@@ -154304,6 +154319,7 @@ var YBr = {
                     useLatestMediaTranscript: o,
                     includeScreenshot: a,
                     answerLength: i.answerLength,
+                    ...(r?.answerLength ? { answerLength: reqLen } : {}),
                     ...(c
                       ? {
                           screenshot: {
@@ -154318,7 +154334,7 @@ var YBr = {
                   },
                 },
                 screenshot: c,
-                signal: t,
+                signal: sig,
                 set: e,
               }));
           } catch (t) {
@@ -154327,6 +154343,45 @@ var YBr = {
           } finally {
             M9.delete(s);
           }
+        },
+        cancelCurrentAnswer: async (n = `user_cancelled`) => {
+          lVr(e, t);
+          let r = t(),
+            i = r.currentRequestId,
+            a = r.currentAssistantMessageId;
+          if (i) (q9(i), N9.delete(i));
+          e({
+            status: `idle`,
+            error: null,
+            fastHint: null,
+            speculativeHint: null,
+            suppressedTurnId: r.activeMediaTurnId ?? null,
+            currentRequestId: null,
+            currentAssistantMessageId: null,
+            ...(a
+              ? {
+                  messages: r.messages.filter(
+                    (e) => e.id !== a || e.content.trim().length > 0,
+                  ),
+                }
+              : {}),
+          });
+          let o = I9;
+          if (!o || o.abortController.signal.aborted) return;
+          try {
+            await B9(
+              {
+                type: `answer_cancel`,
+                payload: {
+                  ...(i ? { requestId: i } : {}),
+                  reason: [`user_cancelled`, `superseded`, `session_ending`].includes(n)
+                    ? n
+                    : `user_cancelled`,
+                },
+              },
+              o.abortController.signal,
+            );
+          } catch {}
         },
         setPromptText: (t) => e({ promptText: t }),
         fillPromptFromNthLatestMediaTranscript: (t) => {
@@ -154542,7 +154597,7 @@ function K9(e, t, n, r) {
   let i = I9;
   if (!i) return;
   ((I9 = null), (L9 += 1));
-  t({settingsStatus:"waiting",settingsError:null});
+  t({settingsStatus:"waiting",settingsError:null,fastHint:null,speculativeHint:null,suppressedTurnId:null,activeMediaTurnId:null});
   let a = n().currentRequestId;
   if ((a && q9(a), i.abortController.abort(Error(e)), N9.clear(), r && a)) {
     xVr(t, a, H9(`answer_request_failed`, { debugMessage: e }));
@@ -154552,6 +154607,7 @@ function K9(e, t, n, r) {
     t({
       status: `idle`,
       error: null,
+      speculativeHint: null,
       currentRequestId: null,
       currentAssistantMessageId: null,
     });
@@ -154565,11 +154621,35 @@ function CheaterIsVerifiedHint(e) {
   );
 }
 function fVr(e, t) {
+  if (e.type === `asr_transcript`) {
+    if (e.payload.channel === `right` && e.payload.itemId && e.payload.text.trim()) {
+      t((t) =>
+        t.activeMediaTurnId === e.payload.itemId
+          ? {}
+          : {
+              activeMediaTurnId: e.payload.itemId,
+              ...(t.suppressedTurnId && t.suppressedTurnId !== e.payload.itemId
+                ? { suppressedTurnId: null }
+                : {}),
+            },
+      );
+    }
+    return;
+  }
   if (e.type === `answer_hint`) {
     t((t) => {
       let n = t.fastHint,
+        s = t.speculativeHint,
         r = e.payload,
         i = CheaterIsVerifiedHint(r);
+      if (!i && t.suppressedTurnId && r.turnId === t.suppressedTurnId) return {};
+      if (
+        !i &&
+        t.activeMediaTurnId &&
+        r.turnId !== t.activeMediaTurnId &&
+        (n?.turnId === t.activeMediaTurnId || s?.turnId === t.activeMediaTurnId)
+      )
+        return {};
       if (n && n.turnId === r.turnId && n.revisionId > r.revisionId) return {};
       if (
         n &&
@@ -154579,7 +154659,29 @@ function fVr(e, t) {
         !i
       )
         return {};
-      return { fastHint: i ? { ...r, receivedAt: Date.now() } : null };
+      if (!i && s && s.turnId === r.turnId && s.revisionId > r.revisionId) return {};
+      if (
+        !i &&
+        s &&
+        s.turnId === r.turnId &&
+        s.revisionId === r.revisionId &&
+        s.answerLength === r.answerLength &&
+        ((s.confidence ?? 0) > (r.confidence ?? 0) ||
+          (s.confidence === r.confidence && s.text === r.text))
+      )
+        return {};
+      return {
+        fastHint: i ? { ...r, receivedAt: Date.now() } : null,
+        speculativeHint: i
+          ? null
+          : {
+              ...r,
+              receivedAt:
+                s?.turnId === r.turnId && s?.receivedAt
+                  ? s.receivedAt
+                  : Date.now(),
+            },
+      };
     });
     return;
   }
@@ -154614,7 +154716,7 @@ function fVr(e, t) {
         return;
       case `answer_finish`:
         (q9(e.payload.requestId),
-          bVr(t, e.payload.requestId, e.payload.status, e.payload.error),
+          bVr(t, e.payload.requestId, e.payload.status, e.payload.error, e.payload.nextFollowUps, e.payload.answerLength),
           N9.delete(e.payload.requestId));
         return;
       case `answer_text_start`:
@@ -154624,10 +154726,15 @@ function fVr(e, t) {
 }
 async function pVr(e, t, n) {
   try {
-    (V9(t), n({ status: `capturing`, error: null, currentRequestId: e }));
+    (V9(t),
+      n((t) =>
+        t.status === `streaming`
+          ? {}
+          : { status: `capturing`, error: null, currentRequestId: e },
+      ));
     let r = await window.api?.overlay?.captureScreen?.();
-    if ((V9(t), !r)) throw Error(`Screenshot capture failed`);
-    if (P9.has(e)) return;
+    if ((V9(t), P9.has(e))) return;
+    if (!r) throw Error(`Screenshot capture failed`);
     let i = QBr(r);
     (N9.set(e, i),
       await B9(
@@ -154647,6 +154754,7 @@ async function pVr(e, t, n) {
         },
         t,
       ),
+      P9.has(e) && N9.delete(e),
       V9(t));
   } catch (r) {
     if ((N9.delete(e), t.aborted || P9.has(e))) return;
@@ -154664,12 +154772,10 @@ async function pVr(e, t, n) {
     }
     if (t.aborted || P9.has(e)) return;
     n((t) =>
-      t.currentRequestId === e
+      t.currentRequestId === e && t.status === `capturing`
         ? {
-            status: `error`,
-            error: H9(`screenshot_capture_failed`, { debugMessage: i }),
+            status: `idle`,
             currentRequestId: null,
-            currentAssistantMessageId: null,
           }
         : {},
     );
@@ -154682,15 +154788,18 @@ async function mVr(e) {
     c = !1,
     l = new Promise((e, n) => {
       o = c5((o) => {
-        if (!(c || i.aborted)) {
+        if (!(c || i.aborted || P9.has(t))) {
           if (o.type === `runtime_error` && rVr(o)) {
             ((c = !0), n(new U9(oVr(o.payload))));
             return;
           }
           if (nVr(o) && o.payload.requestId === t)
             switch (o.type) {
+              case `answer_capture_screenshot_request`:
+                pVr(o.payload.requestId, i, a);
+                return;
               case `answer_turn`:
-                gVr(a, o.payload, r);
+                gVr(a, o.payload, r ?? N9.get(o.payload.requestId) ?? null);
                 return;
               case `answer_attachment_upload`:
                 if (!r) return;
@@ -154707,6 +154816,8 @@ async function mVr(e) {
                     o.payload.requestId,
                     o.payload.status,
                     o.payload.error,
+                    o.payload.nextFollowUps,
+                    o.payload.answerLength,
                   ),
                   e());
                 return;
@@ -154784,15 +154895,22 @@ function gVr(e, t, n) {
     i = {
       id: t.assistantMessageId,
       role: `assistant`,
+      questionText: t.resolvedText,
       content: ``,
       timestamp: Date.now(),
     };
   e((e) => ({
-    messages: hVr(hVr(e.messages, r), i).slice(-40),
+    messages: hVr(hVr(e.messages, r), {
+      ...i,
+      usedAnswerLength: e.activeRequestLength ?? e.answerLength ?? `standard`,
+    }).slice(-40),
+    activeRequestLength: null,
     fastHint:
       CheaterIsVerifiedHint(e.fastHint) && e.fastHint.requestId === t.requestId
         ? e.fastHint
         : null,
+    speculativeHint: null,
+    suppressedTurnId: null,
     currentRequestId: t.requestId ?? e.currentRequestId,
     currentAssistantMessageId: t.assistantMessageId,
     status: `streaming`,
@@ -154814,9 +154932,31 @@ function _Vr(e) {
 }
 function CheaterStripVerifiedLeadDelta(e, t) {
   let n = e.trim(),
-    r = t.trim(),
+    rawLead = String(t ?? ``).trim(),
     i = e.trimStart();
-  if (!n || !r) return e;
+  if (!n || !rawLead) return e;
+  let fenceIdx = rawLead.indexOf("```"),
+    prose = (fenceIdx >= 0 ? rawLead.slice(0, fenceIdx) : rawLead).trim();
+  if (!prose) return e;
+  let lines = prose
+    .split(/\r?\n+/u)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (lines.length < 4)
+    lines = prose
+      .replace(/([。！？!?；;])/gu, `$1\n`)
+      .split(/\r?\n+/u)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  let uniq = [...new Set(lines)].slice(0, 6),
+    cursor = 0;
+  for (let line of uniq) {
+    let idx = prose.indexOf(line, cursor);
+    if (idx < 0) break;
+    cursor = idx + line.length;
+  }
+  let r = cursor > 0 ? prose.slice(0, cursor).trim() : prose;
+  if (!r) return e;
   if (n === r) return ``;
   if (i.startsWith(r)) return i.slice(r.length).replace(/^\s+/u, ``);
   return e;
@@ -154864,8 +155004,16 @@ function yVr(e, t) {
     error: void 0,
   });
 }
-function bVr(e, t, n, r) {
+function bVr(e, t, n, r, followUps, deliveredLength) {
   if (n === `completed` || n === `cancelled`) {
+    let cleanFu =
+        n === `completed` && Array.isArray(followUps)
+          ? followUps.map((x) => String(x ?? ``).trim()).filter(Boolean).slice(0, 3)
+          : [],
+      validLen =
+        n === `completed` && [`quick`, `standard`, `deep`].includes(deliveredLength)
+          ? deliveredLength
+          : null;
     e((e) =>
       e.currentRequestId && e.currentRequestId !== t
         ? {}
@@ -154874,6 +155022,19 @@ function bVr(e, t, n, r) {
             error: null,
             currentRequestId: null,
             currentAssistantMessageId: null,
+            ...((cleanFu.length || validLen) && e.currentAssistantMessageId
+              ? {
+                  messages: e.messages.map((m) =>
+                    m.id === e.currentAssistantMessageId
+                      ? {
+                          ...m,
+                          ...(cleanFu.length ? { nextFollowUps: cleanFu } : {}),
+                          ...(validLen ? { usedAnswerLength: validLen } : {}),
+                        }
+                      : m,
+                  ),
+                }
+              : {}),
           },
     );
     return;
@@ -154888,7 +155049,7 @@ function bVr(e, t, n, r) {
       currentRequestId: t,
       currentAssistantMessageId: null,
       messages: n
-        ? e.messages.filter((e) => e.id !== n || e.content.trim().length > 0)
+        ? e.messages.filter((e) => e.id !== n || e.content.trim().length > 0 || Boolean(e.verifiedLead))
         : e.messages,
     };
   }),
@@ -154904,7 +155065,7 @@ function xVr(e, t, n) {
       currentRequestId: null,
       currentAssistantMessageId: null,
       messages: r
-        ? e.messages.filter((e) => e.id !== r || e.content.trim().length > 0)
+        ? e.messages.filter((e) => e.id !== r || e.content.trim().length > 0 || Boolean(e.verifiedLead))
         : e.messages,
     };
   });
@@ -154974,27 +155135,57 @@ function wVr(e) {
     : { status: `armed`, armedUntil: t + (e.windowMs ?? 3e3) };
 }
 function TVr(e) {
-  return [...e.messages]
-    .sort((e, t) => e.timestamp - t.timestamp)
-    .map((t) =>
-      t.role === `user`
-        ? { type: `answer-user`, message: t }
-        : {
-            type: `answer-assistant`,
-            message: t,
-            isStreaming:
-              e.status === `streaming` && t.id === e.currentAssistantMessageId,
-          },
-    );
+  let sorted = [...e.messages].sort((e, t) => e.timestamp - t.timestamp),
+    deepenedIds = new Set();
+  for (let idx = 0; idx < sorted.length; ++idx) {
+    let m = sorted[idx];
+    if (m?.role === `user` && m.parentMessageId && m.content) {
+      let nextMsg = sorted[idx + 1];
+      if (nextMsg?.role === `assistant` && (nextMsg.usedAnswerLength ?? `standard`) === `deep`) {
+        deepenedIds.add(`${m.parentMessageId}::${m.content.trim()}`);
+      }
+    }
+  }
+  return sorted.map((t) =>
+    t.role === `user`
+      ? { type: `answer-user`, message: t }
+      : {
+          type: `answer-assistant`,
+          message: t,
+          isStreaming:
+            e.status === `streaming` && t.id === e.currentAssistantMessageId,
+          alreadyDeepened: Boolean(
+            t.id && t.questionText && deepenedIds.has(`${t.id}::${t.questionText.trim()}`),
+          ),
+        },
+  );
 }
 function EVr() {
   let e = z9((e) => e.messages),
     t = z9((e) => e.currentAssistantMessageId),
     n = z9((e) => e.status),
-    r = z9((e) => e.fastHint);
+    r = z9((e) => e.fastHint),
+    s = z9((e) => e.speculativeHint);
   return (0, A.useMemo)(() => {
     let i = TVr({ messages: e, currentAssistantMessageId: t, status: n });
-    if (!CheaterIsVerifiedHint(r)) return i;
+    if (!CheaterIsVerifiedHint(r)) {
+      if (n !== `streaming` && s?.text)
+        return [
+          ...i,
+          {
+            type: `answer-speculative-preview`,
+            hint: s,
+            message: {
+              id: `speculative-${s.turnId}`,
+              role: `assistant`,
+              content: ``,
+              timestamp: s.receivedAt ?? Date.now(),
+            },
+            isStreaming: !0,
+          },
+        ];
+      return i;
+    }
     let a = {
         type: `answer-verified-card`,
         hint: r,
@@ -155021,10 +155212,13 @@ function EVr() {
           }
         : e,
     );
-  }, [e, t, n, r]);
+  }, [e, t, n, r, s]);
 }
 function CheaterVerifiedLeadLines(e) {
-  let t = String(e ?? ``).trim();
+  let raw = String(e ?? ``).trim();
+  if (!raw) return [];
+  let fenceIdx = raw.indexOf("```"),
+    t = (fenceIdx >= 0 ? raw.slice(0, fenceIdx) : raw).trim();
   if (!t) return [];
   let n = t
     .split(/\r?\n+/u)
@@ -155042,35 +155236,54 @@ function CheaterVerifiedLeadCard({ hint: e }) {
   let t = e.answerLength ?? `standard`,
     n = CheaterVerifiedLeadLines(e.text),
     r = Math.round(e.confidence * 100);
+  if (!n.length) return null;
   return (0, P.jsxs)(`div`, {
     "data-aether-verified-card": `true`,
     "data-line-budget": `4-6`,
     "data-line-count": n.length,
     role: `status`,
-    className: `rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-2 text-ui`,
+    className: `cb-verified-card rounded-xl border px-3 py-2.5 text-ui`,
     children: [
       (0, P.jsxs)(`div`, {
-        className: `flex items-center justify-between gap-2 font-medium text-emerald-700 dark:text-emerald-300`,
+        className: `cb-verified-head flex items-center justify-between gap-2 font-medium`,
         children: [
-          (0, P.jsx)(`span`, { children: `⚡ 快速提示 · 已核验直出` }),
           (0, P.jsxs)(`span`, {
-            className: `shrink-0 text-[10px] font-normal tabular-nums opacity-80`,
+            className: `inline-flex min-w-0 items-center gap-1.5`,
+            children: [
+              (0, P.jsx)(`span`, {
+                className: `cb-verified-dot shrink-0`,
+                "aria-hidden": `true`,
+              }),
+              (0, P.jsx)(`span`, {
+                className: `truncate`,
+                children: `快速提示 · 已核验`,
+              }),
+              e.intent
+                ? (0, P.jsx)(`span`, {
+                    className: `cb-speculative-pill`,
+                    children: e.intent,
+                  })
+                : null,
+            ],
+          }),
+          (0, P.jsxs)(`span`, {
+            className: `shrink-0 text-[10.5px] font-normal tabular-nums text-muted-foreground`,
             children: [CheaterAnswerLengthLabels[t] ?? `标准`, ` · `, r, `%`],
           }),
         ],
       }),
       (0, P.jsx)(`div`, {
-        className: `mt-1.5 grid gap-0.5 text-foreground/90`,
+        className: `mt-1.5 grid gap-1 text-foreground/92`,
         "data-aether-verified-lines": `true`,
         children: n.map((e, t) =>
           (0, P.jsxs)(
             `div`,
             {
-              className: `flex min-w-0 gap-1.5`,
+              className: `flex min-w-0 gap-2 leading-relaxed`,
               children: [
                 (0, P.jsx)(`span`, {
-                  className: `select-none text-emerald-600/80`,
-                  children: `•`,
+                  className: `cb-cue-bullet select-none`,
+                  children: `·`,
                 }),
                 (0, P.jsx)(`span`, {
                   className: `min-w-0 wrap-break-word`,
@@ -155102,49 +155315,78 @@ function CheaterAnswerLengthSwitch({ value: e, onChange: t, disabled: n }) {
       )
         return;
       let r = { 1: `quick`, 2: `standard`, 3: `deep` }[n.key];
-      r && (n.preventDefault(), t(r));
+      if (r) {
+        n.preventDefault();
+        t(r);
+        return;
+      }
+      if ((n.key === `d` || n.key === `D`) && ![`INPUT`, `TEXTAREA`].includes(document.activeElement?.tagName ?? ``) && !document.activeElement?.isContentEditable) {
+        let st = z9.getState(),
+          proj = TVr({ messages: st.messages, currentAssistantMessageId: st.currentAssistantMessageId, status: st.status }),
+          target = [...proj].reverse().find(
+            (it) =>
+              it.type === `answer-assistant` &&
+              !it.isStreaming &&
+              !it.alreadyDeepened &&
+              it.message.questionText &&
+              (it.message.usedAnswerLength ?? it.message.verifiedLead?.answerLength ?? `standard`) !== `deep` &&
+              (it.message.content || it.message.verifiedLead),
+          );
+        if (target) {
+          n.preventDefault();
+          void (async () => {
+            let cur = z9.getState();
+            if (cur.status === `capturing` || cur.status === `streaming`) {
+              await cur.cancelCurrentAnswer(`superseded`);
+            }
+            let pid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target.message.id ?? ``)
+              ? target.message.id
+              : void 0;
+            await z9.getState().sendAnswerMessage(target.message.questionText, {
+              answerLength: `deep`,
+              useLatestMediaTranscript: !1,
+              includeScreenshot: !1,
+              ...(pid ? { parentMessageId: pid } : {}),
+            });
+          })();
+        }
+      }
     };
     return (
       window.addEventListener(`keydown`, n),
       () => window.removeEventListener(`keydown`, n)
     );
   }, [t]));
-  return (0, P.jsxs)(`div`, {
+  return (0, P.jsx)(`div`, {
     role: `radiogroup`,
     "aria-label": `回答长度`,
     "data-answer-length": e,
-    title: `当前回答长度：${CheaterAnswerLengthLabels[e] ?? `标准`}`,
-    className: `inline-flex h-7 items-center gap-0.5 rounded-full border border-border/70 bg-background/55 p-0.5`,
-    children: [
-      (0, P.jsx)(`span`, {
-        className: `whitespace-nowrap px-1 text-[9px] text-muted-foreground`,
-        "aria-live": `polite`,
-        children: `回答：${CheaterAnswerLengthLabels[e] ?? `标准`}`,
-      }),
-      ...CheaterAnswerLengthOptions.map((r) =>
-        (0, P.jsx)(
-          `button`,
-          {
-            type: `button`,
-            role: `radio`,
-            "aria-checked": e === r.value,
-            "aria-label": `${r.label}（${r.shortcut}）`,
-            title: `${r.label} · ${r.shortcut}`,
-            disabled: n,
-            onClick: () => t(r.value),
-            className: N(
-              `h-5 rounded-full px-1.5 text-[10px] transition-colors`,
-              e === r.value
-                ? `bg-primary text-primary-foreground shadow-xs`
-                : `text-muted-foreground hover:bg-muted hover:text-foreground`,
-              n && `cursor-not-allowed opacity-50`,
-            ),
-            children: r.label,
-          },
-          r.value,
-        ),
+    title: `当前回答长度：${CheaterAnswerLengthLabels[e] ?? `标准`}（Alt+1/2/3）`,
+    className: `cb-length-switch inline-flex h-7 items-center gap-0.5 rounded-full border border-border/65 bg-background/55 p-0.5`,
+    children: CheaterAnswerLengthOptions.map((r) =>
+      (0, P.jsx)(
+        `button`,
+        {
+          type: `button`,
+          role: `radio`,
+          "aria-checked": e === r.value,
+          "aria-label": `${r.label}（${r.shortcut}）`,
+          title: `${r.label} · ${r.shortcut}`,
+          disabled: n,
+          onMouseDown: (e) => e.preventDefault(),
+          onClick: () => t(r.value),
+          className: N(
+            `h-5.5 rounded-full px-2 text-[11px] font-medium transition-colors`,
+            e === r.value
+              ? `bg-foreground text-background shadow-2xs`
+              : `text-muted-foreground hover:bg-muted/80 hover:text-foreground`,
+            n && `cursor-not-allowed opacity-50`,
+          ),
+          children: r.label,
+        },
+        r.value,
       ),
-    ],
+    ),
   });
 }
 function CheaterAsrStatusNotice({ status: e }) {
@@ -155186,6 +155428,219 @@ function CheaterAsrStatusNotice({ status: e }) {
     ],
   });
 }
+function CheaterSplitRadarCue(e) {
+  let t = String(e ?? ``).replace(/^\s*[•·-]\s*/u, ``).trim(),
+    n = t.indexOf(`：`);
+  return n > 0 && n <= 24
+    ? { title: t.slice(0, n), body: t.slice(n + 1).trim() }
+    : { title: ``, body: t };
+}
+function CheaterSpeculativePreviewCard({ hint: e }) {
+  let t = e.answerLength ?? `standard`,
+    n = typeof e.confidence === `number` ? e.confidence : 0.65,
+    tier =
+      e.stage === `ready` || n >= 0.85
+        ? `instant`
+        : e.stage === `draft` || n >= 0.75
+          ? `draft`
+          : `radar`,
+    interactive = j9((s) => s.interactionMode !== `passive`),
+    answerStatus = z9((s) => s.status),
+    canAdoptNow = interactive && answerStatus === `idle` && tier !== `radar`,
+    showPassiveHotkey = !interactive && answerStatus === `idle` && tier !== `radar`,
+    pendingText = O9((e) => e.pendingMediaTranscript?.content ?? ``).trim(),
+    finalTurnText = O9((s) => {
+      for (let idx = s.messages.length - 1; idx >= 0; --idx) {
+        let m = s.messages[idx];
+        if (m.source === `media` && m.id === e.turnId && m.content) return m.content;
+      }
+      return ``;
+    }).trim(),
+    r = pendingText || finalTurnText,
+    listeningTag = pendingText ? `正在听` : `已捕获`,
+    cues = Array.isArray(e.cues) ? e.cues.filter(Boolean) : [],
+    hasStructuredRadar = tier === `radar` && Boolean(e.strategy || cues.length > 0),
+    i =
+      tier === `instant`
+        ? n >= 0.88
+          ? `边听边答 · 零间隙就绪`
+          : `边听边答 · 已就绪`
+        : tier === `draft`
+          ? `边听边答 · 生成中`
+          : `边听边答 · 知识定位`;
+  return (0, P.jsxs)(`div`, {
+    "data-cheater-speculative-card": `true`,
+    "data-speculative-tier": tier,
+    role: `status`,
+    className: `cb-speculative-card rounded-xl border px-3 py-2.5 text-ui`,
+    children: [
+      (0, P.jsxs)(`div`, {
+        className: `cb-speculative-head flex items-center justify-between gap-2`,
+        children: [
+          (0, P.jsxs)(`span`, {
+            className: `inline-flex min-w-0 items-center gap-1.5`,
+            children: [
+              (0, P.jsx)(`span`, {
+                className: `cb-speculative-dot shrink-0`,
+                "aria-hidden": `true`,
+              }),
+              (0, P.jsx)(`span`, {
+                className: `cb-speculative-title truncate font-medium`,
+                children: i,
+              }),
+              e.intent
+                ? (0, P.jsx)(`span`, {
+                    className: `cb-speculative-pill shrink-0`,
+                    children: e.intent,
+                  })
+                : null,
+              e.scope
+                ? (0, P.jsx)(`span`, {
+                    className: `cb-speculative-scope truncate`,
+                    children: e.scope,
+                  })
+                : null,
+            ],
+          }),
+          (0, P.jsxs)(`span`, {
+            className: `inline-flex shrink-0 items-center gap-2`,
+            children: [
+              canAdoptNow
+                ? (0, P.jsx)(`button`, {
+                    type: `button`,
+                    className: `cb-speculative-adopt`,
+                    title: `不等对方说完，立即将当前预生成内容定稿（Ctrl+Alt+A 直出 · 双击 Esc 可随时中断）`,
+                    onMouseDown: (e) => e.preventDefault(),
+                    onClick: () => {
+                      void z9.getState().sendAnswerMessage(``);
+                    },
+                    children: `立即采用`,
+                  })
+                : showPassiveHotkey
+                  ? (0, P.jsx)(`span`, {
+                      className: `cb-speculative-hotkey`,
+                      title: `穿透隐身模式下按 Ctrl+Alt+A 零切屏直接采用`,
+                      children: `Ctrl+Alt+A 直出`,
+                    })
+                  : null,
+              (0, P.jsx)(`span`, {
+                className: `text-[10.5px] font-normal tabular-nums text-muted-foreground`,
+                children: CheaterAnswerLengthLabels[t] ?? `标准`,
+              }),
+            ],
+          }),
+        ],
+      }),
+      r
+        ? (0, P.jsxs)(`div`, {
+            className: `cb-speculative-listening mt-1.5 flex items-center gap-1.5 truncate text-[11.5px]`,
+            title: r,
+            children: [
+              (0, P.jsx)(`span`, {
+                className: `cb-speculative-listening-tag shrink-0`,
+                children: listeningTag,
+              }),
+              (0, P.jsx)(`span`, {
+                className: `truncate`,
+                children: r.length > 56 ? `…${r.slice(-56)}` : r,
+              }),
+            ],
+          })
+        : null,
+      tier !== `radar` && cues.length > 0
+        ? (0, P.jsxs)(`div`, {
+            className: `cb-speculative-anchors`,
+            "data-cheater-kb-anchors": `true`,
+            children: [
+              (0, P.jsx)(`span`, {
+                className: `cb-anchor-label`,
+                children: `已抽知识`,
+              }),
+              ...cues.map((cue, idx) => {
+                let parsed = CheaterSplitRadarCue(cue),
+                  chipText =
+                    parsed.title ||
+                    (parsed.body.length > 22
+                      ? `${parsed.body.slice(0, 22)}…`
+                      : parsed.body);
+                return (0, P.jsx)(
+                  `span`,
+                  {
+                    className: `cb-anchor-chip`,
+                    title: cue,
+                    children: chipText,
+                  },
+                  `${idx}-${chipText}`,
+                );
+              }),
+            ],
+          })
+        : null,
+      (0, P.jsx)(`div`, {
+        className: N(
+          `mt-2 wrap-break-word leading-relaxed text-foreground/92`,
+          tier === `radar` && !hasStructuredRadar && `whitespace-pre-wrap`,
+        ),
+        "data-cheater-speculative-body": `true`,
+        "data-aether-selectable": !0,
+        children:
+          tier !== `radar`
+            ? (0, P.jsx)(R0, {
+                isAnimating: tier === `draft`,
+                caret: !1,
+                children: e.text,
+              })
+            : hasStructuredRadar
+              ? (0, P.jsxs)(`div`, {
+                  className: `cb-speculative-radar-grid`,
+                  children: [
+                    e.strategy
+                      ? (0, P.jsx)(`div`, {
+                          className: `cb-speculative-strategy`,
+                          children: e.strategy,
+                        })
+                      : null,
+                    cues.length > 0
+                      ? (0, P.jsx)(`div`, {
+                          className: `cb-speculative-cues`,
+                          children: cues.map((cue, idx) => {
+                            let parsed = CheaterSplitRadarCue(cue);
+                            return (0, P.jsxs)(
+                              `div`,
+                              {
+                                className: `cb-speculative-cue`,
+                                children: [
+                                  (0, P.jsx)(`span`, {
+                                    className: `cb-cue-bullet select-none`,
+                                    "aria-hidden": `true`,
+                                    children: `·`,
+                                  }),
+                                  (0, P.jsxs)(`span`, {
+                                    className: `min-w-0 wrap-break-word`,
+                                    children: [
+                                      parsed.title
+                                        ? (0, P.jsx)(`strong`, {
+                                            className: `cb-cue-title`,
+                                            children: `${parsed.title} `,
+                                          })
+                                        : null,
+                                      parsed.body,
+                                    ],
+                                  }),
+                                ],
+                              },
+                              `${idx}-${cue}`,
+                            );
+                          }),
+                        })
+                      : null,
+                  ],
+                })
+              : e.text,
+      }),
+    ],
+  });
+}
 function DVr() {
   let e = z9((e) => e.status),
     t = z9((e) => e.error),
@@ -155214,6 +155669,7 @@ function DVr() {
     m = (0, A.useCallback)(
       async (e) => {
         r(``);
+        window.api?.overlay?.setTypingFocus?.(!1);
         let t = a ? void 0 : u;
         await l(e.text, t ? { parentMessageId: t } : void 0);
       },
@@ -155245,6 +155701,17 @@ function DVr() {
             (0, P.jsx)(d2, {
               className: `max-h-28 text-ui`,
               disabled: f,
+              onPointerDown: (e) => {
+                let el = e.currentTarget;
+                window.api?.overlay?.setTypingFocus?.(!0);
+                requestAnimationFrame(() => el?.focus?.());
+              },
+              onFocus: () => {
+                window.api?.overlay?.setTypingFocus?.(!0);
+              },
+              onBlur: () => {
+                window.api?.overlay?.setTypingFocus?.(!1);
+              },
               onChange: (e) => r(e.target.value),
               onKeyDown: h,
               placeholder: p ?? fE(),
@@ -155260,6 +155727,7 @@ function DVr() {
                     (0, P.jsx)(E8, {
                       pressed: a,
                       onPressedChange: o,
+                      onMouseDown: (e) => e.preventDefault(),
                       disabled: f,
                       "aria-label": a ? mE() : pE(),
                       children: bk(),
@@ -155267,6 +155735,7 @@ function DVr() {
                   (0, P.jsx)(E8, {
                     pressed: s === `auto`,
                     onPressedChange: (e) => c(e ? `auto` : `manual`),
+                    onMouseDown: (e) => e.preventDefault(),
                     disabled: f || v?.state === `manual_only`,
                     "aria-label": s === `auto` ? sE() : oE(),
                     children: xk(),
@@ -155313,7 +155782,10 @@ function DVr() {
               }),
               (0, P.jsx)(m2, {
                 status: kVr(e),
-                disabled: f,
+                disabled: !1,
+                onStop: () => {
+                  void z9.getState().cancelCurrentAnswer(`user_cancelled`);
+                },
                 className: `size-7 rounded-full`,
               }),
             ],
@@ -155377,7 +155849,7 @@ function Y9({ radius: e = `default`, className: t, children: n, ...r }) {
 var jVr = 0.6;
 function CheaterAnswerEmpty(){
   const mode=z9(e=>e.automationMode),sync=z9(e=>e.settingsStatus);
-  return (0,P.jsx)('p',{className:'px-4 text-center text-xs leading-relaxed',children:sync==='failed'?'回答设置未同步，请点击下方重试。':sync!=='ready'?'正在连接面试，设置将在连接后同步。':mode==='auto'?'自动回答已就绪。等待对方说完问题，也可以输入问题或附截图。':'手动回答已就绪。输入问题，或留空发送最新的对方问题。'});
+  return (0,P.jsx)('p',{className:'px-4 text-center text-xs leading-relaxed',children:sync==='failed'?'回答设置未同步，请点击下方重试。':sync!=='ready'?'正在连接面试，设置将在连接后同步。':mode==='auto'?'实时边听边答已就绪。对方开口即预抽知识库并同步生成回答，也可随时输入或附截图。':'手动回答已就绪。输入问题，或留空发送最新的对方问题。'});
 }
 function CheaterSettingsFeedback(){
   const state=z9(e=>e.settingsStatus),retry=z9(e=>e.retrySettings);
@@ -155453,15 +155925,55 @@ function MVr() {
     })
   );
 }
+function CheaterComputeVerifiedRemainder(content, verifiedLead) {
+  let rawContent = String(content ?? ``);
+  if (!verifiedLead || !rawContent) return rawContent;
+  let leadText = String(verifiedLead.text ?? ``).trim();
+  if (!leadText) return rawContent;
+  let fenceIdx = leadText.indexOf("```");
+  let proseOnly = (fenceIdx >= 0 ? leadText.slice(0, fenceIdx) : leadText).trim();
+  if (!proseOnly) return rawContent;
+  let lines = CheaterVerifiedLeadLines(leadText);
+  if (!lines.length) return rawContent;
+  let cursor = 0;
+  for (let line of lines) {
+    if (!line || line.startsWith("```")) break;
+    let idx = proseOnly.indexOf(line, cursor);
+    if (idx < 0) break;
+    cursor = idx + line.length;
+  }
+  let displayedPrefix = cursor > 0 ? proseOnly.slice(0, cursor).trim() : proseOnly;
+  if (!displayedPrefix) return rawContent;
+  let trimmedStart = rawContent.trimStart();
+  let trimmedBoth = rawContent.trim();
+  if (trimmedBoth === displayedPrefix || displayedPrefix.startsWith(trimmedBoth)) return ``;
+  if (trimmedStart.startsWith(displayedPrefix)) {
+    return trimmedStart.slice(displayedPrefix.length).replace(/^\s+/u, ``);
+  }
+  return rawContent;
+}
 function NVr({ item: e }) {
-  if (e.type === `answer-verified-card`)
+  let interactive = j9((s) => s.interactionMode !== `passive`);
+  if (e.type === `answer-speculative-preview`)
     return (0, P.jsx)(I0, {
       from: `assistant`,
+      className: `max-w-full`,
       children: (0, P.jsx)(L0, {
-        className: `text-ui`,
+        className: `w-full overflow-visible text-ui`,
+        children: (0, P.jsx)(CheaterSpeculativePreviewCard, { hint: e.hint }),
+      }),
+    });
+  if (e.type === `answer-verified-card`) {
+    if (!CheaterVerifiedLeadLines(e.hint?.text).length) return null;
+    return (0, P.jsx)(I0, {
+      from: `assistant`,
+      className: `max-w-full`,
+      children: (0, P.jsx)(L0, {
+        className: `w-full overflow-visible text-ui`,
         children: (0, P.jsx)(CheaterVerifiedLeadCard, { hint: e.hint }),
       }),
     });
+  }
   if (e.type === `answer-user`)
     return (0, P.jsxs)(I0, {
       from: `user`,
@@ -155478,31 +155990,46 @@ function NVr({ item: e }) {
           }),
       ],
     });
+  let hasLeadLines = Boolean(
+      e.message.verifiedLead && CheaterVerifiedLeadLines(e.message.verifiedLead.text).length > 0,
+    ),
+    appendedContent = hasLeadLines
+      ? CheaterComputeVerifiedRemainder(e.message.content, e.message.verifiedLead)
+      : e.message.content,
+    usedLen = e.message.usedAnswerLength ?? e.message.verifiedLead?.answerLength ?? `standard`,
+    canDeepDiveThis = Boolean(
+      !e.isStreaming &&
+      !e.alreadyDeepened &&
+      e.message.questionText &&
+      usedLen !== `deep` &&
+      (e.message.content || e.message.verifiedLead),
+    ),
+    hasFollowUps = Boolean(!e.isStreaming && e.message.nextFollowUps?.length);
   return (0, P.jsx)(I0, {
     from: `assistant`,
     children: (0, P.jsxs)(L0, {
       className: `text-ui`,
       children: [
-        e.message.verifiedLead
+        hasLeadLines
           ? (0, P.jsx)(CheaterVerifiedLeadCard, {
               hint: e.message.verifiedLead,
             })
           : null,
-        e.message.content
+        appendedContent
           ? (0, P.jsx)(`div`, {
-              className: e.message.verifiedLead ? `mt-2` : `contents`,
-              "data-aether-qwen-append": e.message.verifiedLead ? `true` : void 0,
+              className: hasLeadLines ? `mt-2` : `contents`,
+              "data-aether-qwen-append": hasLeadLines ? `true` : void 0,
               "data-aether-selectable": !0,
               children: (0, P.jsx)(R0, {
                 isAnimating: e.isStreaming,
-                children: e.message.content,
+                children: appendedContent,
               }),
             })
-          : e.isStreaming
+          : e.isStreaming && !e.message.content
             ? (0, P.jsxs)(`span`, {
                 className: N(
                   `inline-flex items-center gap-1.5 text-muted-foreground`,
-                  e.message.verifiedLead && `mt-2`,
+                  hasLeadLines && `mt-2`,
                 ),
                 children: [
                   (0, P.jsx)(I, {
@@ -155513,6 +156040,91 @@ function NVr({ item: e }) {
                 ],
               })
             : null,
+        canDeepDiveThis || hasFollowUps
+          ? (0, P.jsxs)(`div`, {
+              className: `cb-followup-footer`,
+              "data-cheater-followup-footer": `true`,
+              children: [
+                canDeepDiveThis
+                  ? (0, P.jsx)(`button`, {
+                      type: `button`,
+                      className: `cb-deep-dive-chip`,
+                      "data-cheater-deep-dive-btn": `true`,
+                      title: interactive
+                        ? `展开本题深挖档（Alt+D · 底层机制细节 · 边界坑点 · 工程取舍）`
+                        : `当前为穿透隐身模式，按 Ctrl+Alt+I 切回交互后可点击继续深挖`,
+                      disabled: !interactive,
+                      onMouseDown: (ev) => ev.preventDefault(),
+                      onClick: async () => {
+                        if (!interactive) return;
+                        let st = z9.getState();
+                        if (st.status === `capturing` || st.status === `streaming`) {
+                          await st.cancelCurrentAnswer(`superseded`);
+                        }
+                        let pid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(e.message.id ?? ``)
+                          ? e.message.id
+                          : void 0;
+                        await z9.getState().sendAnswerMessage(e.message.questionText, {
+                          answerLength: `deep`,
+                          useLatestMediaTranscript: !1,
+                          includeScreenshot: !1,
+                          ...(pid ? { parentMessageId: pid } : {}),
+                        });
+                      },
+                      children: `继续深挖`,
+                    })
+                  : null,
+                hasFollowUps
+                  ? (0, P.jsx)(`span`, {
+                      className: `cb-followup-footer-label`,
+                      children: `下一击预判：`,
+                    })
+                  : null,
+                ...(hasFollowUps
+                  ? e.message.nextFollowUps.map((fu, idx) =>
+                      (0, P.jsxs)(
+                        P.Fragment,
+                        {
+                          children: [
+                            idx > 0
+                              ? (0, P.jsx)(`span`, {
+                                  className: `cb-followup-sep`,
+                                  "aria-hidden": `true`,
+                                  children: ` · `,
+                                })
+                              : null,
+                            (0, P.jsx)(`button`, {
+                              type: `button`,
+                              className: `cb-followup-chip`,
+                              "data-cheater-followup-chip": `true`,
+                              disabled: !interactive,
+                              onMouseDown: (ev) => ev.preventDefault(),
+                              onClick: async () => {
+                                if (!interactive) return;
+                                let st = z9.getState();
+                                if (st.status === `capturing` || st.status === `streaming`) {
+                                  await st.cancelCurrentAnswer(`superseded`);
+                                }
+                                let pid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(e.message.id ?? ``)
+                                  ? e.message.id
+                                  : void 0;
+                                await z9.getState().sendAnswerMessage(fu, {
+                                  useLatestMediaTranscript: !1,
+                                  includeScreenshot: !1,
+                                  ...(pid ? { parentMessageId: pid } : {}),
+                                });
+                              },
+                              children: fu,
+                            }),
+                          ],
+                        },
+                        `${idx}:${fu}`,
+                      ),
+                    )
+                  : []),
+              ],
+            })
+          : null,
       ],
     }),
   });
@@ -155560,6 +156172,9 @@ function CheaterAudioLevelIndicator() {
     systemAudio: { rms: 0, peak: 0 },
     timestamp: 0,
   });
+  let peerActive = e.systemAudio.rms >= 0.008,
+    selfActive = e.microphone.rms >= 0.018 && (!peerActive || e.microphone.rms >= e.systemAudio.rms * 1.25),
+    speakerRole = peerActive && selfActive ? `overlap` : peerActive ? `interviewer` : selfActive ? `candidate` : `idle`;
   return (
     (0, A.useEffect)(
       () =>
@@ -155569,14 +156184,25 @@ function CheaterAudioLevelIndicator() {
       [],
     ),
     (0, P.jsxs)(`div`, {
+      "data-active-speaker": speakerRole,
       className: `inline-flex h-8 items-center gap-1.5 rounded-full bg-muted/60 px-2 text-[10px] text-muted-foreground`,
-      title: `实时音量：对方声音来自系统音频，本机声音来自麦克风`,
+      title: `智能双路声源分离：系统音频精准锁定对方提问，自动过滤扬声器外放串音与本人回声`,
       "aria-label": `实时音量，对方 ${Math.round(e.systemAudio.rms * 100)}%，本机 ${Math.round(e.microphone.rms * 100)}%`,
       children: [
-        (0, P.jsx)(`span`, { className: `whitespace-nowrap`, children: `对方` }),
+        (0, P.jsx)(`span`, {
+          className: N(`whitespace-nowrap transition-colors`, peerActive && `cb-speaker-active-peer font-medium text-foreground`),
+          children: `对方`,
+        }),
         (0, P.jsx)(CheaterAudioLevelBar, { level: e.systemAudio.rms, peak: e.systemAudio.peak, color: `bg-emerald-500` }),
-        (0, P.jsx)(`span`, { className: `ml-1 whitespace-nowrap`, children: `本机` }),
-        (0, P.jsx)(CheaterAudioLevelBar, { level: e.microphone.rms, peak: e.microphone.peak, color: `bg-sky-500` }),
+        ...(e.microphone.peak > 0.0005
+          ? [
+              (0, P.jsx)(`span`, {
+                className: N(`ml-1 whitespace-nowrap transition-colors`, selfActive && `cb-speaker-active-self font-medium text-foreground`),
+                children: `本机`,
+              }),
+              (0, P.jsx)(CheaterAudioLevelBar, { level: e.microphone.rms, peak: e.microphone.peak, color: `bg-sky-500` }),
+            ]
+          : []),
       ],
     })
   );
@@ -155609,17 +156235,17 @@ function CheaterExitControls({onEnd, endArmed, interactive}) {
     try { await window.api.overlay.quitApp(); }
     catch { setBusy(false); setArmed(0); setError(`退出失败，请按 Ctrl+Alt+Shift+Q 重试。`); }
   }
-  return (0, P.jsxs)(`div`, {className: `flex items-center gap-2`, children: [
-    (0, P.jsx)(`span`, {className: `text-xs text-muted-foreground whitespace-nowrap`, title: `${interactionKey} 切换鼠标交互`, children: interactive ? `可点击` : `穿透中 · ${interactionKey} 解锁`}),
-    (0, P.jsx)(F, {size: `sm`, variant: `default`, disabled: busy,
+  return (0, P.jsxs)(`div`, {className: `flex items-center gap-1.5`, children: [
+    (0, P.jsx)(`span`, {className: `cb-hud-mode text-[11px] text-muted-foreground whitespace-nowrap`, title: `${interactionKey} 切换鼠标交互`, children: interactive ? `可点击` : `穿透 · ${interactionKey}`}),
+    (0, P.jsx)(F, {size: `sm`, variant: endArmed ? `default` : `ghost`, disabled: busy,
       onClick: async () => { setArmed(0); setError(``); await onEnd(); },
       title: `结束本场面试并返回主界面 · ${X5(`end_session`) ?? `未设置快捷键`}（按两次）`,
       "aria-label": endArmed ? `确认结束面试` : `结束面试`,
-      className: `whitespace-nowrap px-3`, children: endArmed ? `确认结束面试` : `结束面试`}),
-    (0, P.jsx)(F, {size: `sm`, variant: `destructive`, disabled: busy, onClick: quit,
+      className: `cb-hud-action whitespace-nowrap px-2.5 text-xs`, children: endArmed ? `确认结束面试` : `结束面试`}),
+    (0, P.jsx)(F, {size: `sm`, variant: armed ? `destructive` : `ghost`, disabled: busy, onClick: quit,
       title: `结束面试并关闭整个软件 · ${X5(`quit_app`) ?? `未设置快捷键`} 可直接退出`,
       "aria-label": armed ? `确认退出软件` : `退出软件`,
-      className: `whitespace-nowrap px-3`, children: busy ? `正在退出…` : armed ? `确认退出软件` : `退出软件`}),
+      className: `cb-hud-action cb-hud-quit whitespace-nowrap px-2.5 text-xs`, children: busy ? `正在退出…` : armed ? `确认退出软件` : `退出软件`}),
     error && (0, P.jsx)(`p`, {role: `alert`, className: `absolute top-full mt-2 rounded-md bg-background p-3 text-destructive text-ui`, children: error})
   ]});
 }
@@ -155691,7 +156317,7 @@ function RVr({
                 t ? `-rotate-90` : `rotate-90`,
               ),
             }),
-            (0, P.jsx)(`p`, { className: `font-serif`, children: jS() }),
+            (0, P.jsx)(`p`, { className: `text-xs font-medium tracking-tight`, children: jS() }),
             (0, P.jsx)(t8, {
               className: `gap-0`,
               children: m.map((e) =>
@@ -156187,6 +156813,9 @@ function iHr() {
           case `toggle_auto_answer`:
             z9.getState().toggleAutomationMode();
             break;
+          case `cancel_answer`:
+            void z9.getState().cancelCurrentAnswer(`user_cancelled`);
+            break;
           case `ask_transcript_1`:
           case `ask_transcript_2`:
           case `ask_transcript_3`:
@@ -156205,6 +156834,32 @@ function iHr() {
       });
       return () => e();
     }, [x, C, T, S, y, v]),
+    (0, A.useEffect)(() => {
+      let lastEscAt = 0,
+        onKeyDown = (e) => {
+          if (e.key !== `Escape` || e.repeat) return;
+          let now = Date.now();
+          if (now - lastEscAt <= 450) {
+            lastEscAt = 0;
+            let st = z9.getState();
+            if (
+              st.status === `streaming` ||
+              st.status === `capturing` ||
+              st.speculativeHint ||
+              st.fastHint
+            ) {
+              e.preventDefault();
+              void st.cancelCurrentAnswer(`user_cancelled`);
+            }
+            return;
+          }
+          lastEscAt = now;
+        };
+      return (
+        window.addEventListener(`keydown`, onKeyDown, !0),
+        () => window.removeEventListener(`keydown`, onKeyDown, !0)
+      );
+    }, []),
     (0, A.useEffect)(() => {
       if (!p) return;
       let e = Math.max(0, p - Date.now()),

@@ -53,6 +53,10 @@ export function validateCuratedPackage(input) {
       project:required(c.project || packageId, "项目", 100), question:required(c.question, "问题", 500),
       aliases:strings(c.aliases), followUps:strings(c.followUps), uncertainties:strings(c.uncertainties),
       tags:strings(c.tags ?? [c.project || packageId], 12), evidence,
+      ...(Array.isArray(c.multiVectors) && c.multiVectors.length ? {
+        multiVectors: c.multiVectors.slice(0, 24),
+        ...(typeof c.embeddingModel === "string" && c.embeddingModel.trim() ? { embeddingModel: c.embeddingModel.trim().slice(0, 128) } : {}),
+      } : {}),
       kind:personal ? "personal" : "knowledge", status:personal ? "needs_confirmation" : "ready",
       contributionStatus:["technical_only","resume_stated","pending"].includes(c.contributionStatus) ? c.contributionStatus : "pending"};
   });

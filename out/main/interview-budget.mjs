@@ -1,6 +1,7 @@
 import {createHmac, randomUUID} from 'node:crypto';
-import {mkdir, readFile, readdir, rename, rm, writeFile} from 'node:fs/promises';
+import {readFile, readdir, rm} from 'node:fs/promises';
 import {basename, dirname, join} from 'node:path';
+import {writeFileAtomic} from './atomic-file.mjs';
 import {authorizeRecordExport} from './interview-export.mjs';
 
 export const BALANCE_ENDPOINT = 'https://business.aliyuncs.com/';
@@ -210,13 +211,11 @@ export class InterviewBudgetStore {
   async #commit(next) {
     if (this.#loadError) fail('storage_locked', this.#loadError);
     this.#secure();
-    const temporary = `${this.filePath}.${randomUUID()}.tmp`;
     try {
       const ciphertext = this.safeStorage.encryptString(JSON.stringify(next)).toString('base64');
-      await mkdir(dirname(this.filePath), {recursive: true});
-      await writeFile(temporary, JSON.stringify({version: 1, ciphertext}) + '\n', {encoding: 'utf8', mode: 0o600});
-      await rename(temporary, this.filePath); this.#state = next;
-    } catch {await rm(temporary, {force: true}).catch(() => {}); fail('storage_write', '预算未能安全保存，请检查本地数据目录。');}
+      await writeFileAtomic(this.filePath, JSON.stringify({version: 1, ciphertext}) + '\n', {encoding: 'utf8', mode: 0o600});
+      this.#state = next;
+    } catch {fail('storage_write', '预算未能安全保存，请检查本地数据目录。');}
   }
   getPublicState() {
     const s = this.#state;
@@ -259,7 +258,7 @@ export class InterviewBudgetStore {
         // Remove only files with this store's exact UUID temporary-name shape.
         const prefix = `${basename(this.filePath)}.`;
         const entries = await readdir(dirname(this.filePath)).catch(error => {if (error.code === 'ENOENT') return []; throw error;});
-        for (const name of entries) if (name.startsWith(prefix) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/.test(name.slice(prefix.length))) await rm(join(dirname(this.filePath), name), {force: true});
+        for (const name of entries) if (name.startsWith(prefix) && /^(?:\d+\.\d+\.[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.tmp$/.test(name.slice(prefix.length))) await rm(join(dirname(this.filePath), name), {force: true});
         await rm(this.filePath, {force: true});
       } catch {fail('storage_clear', '预算数据未能清除，请检查本地数据目录。');}
       this.#state = initialState(); this.#generation++; this.#loadError = null; this.#refreshError = null;

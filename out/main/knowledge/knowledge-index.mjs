@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile } from "node:fs/promises";
+import { writeFileAtomic } from "../atomic-file.mjs";
 import { extractUploadedDocument } from "./extractors.mjs";
 import { FOLDER_FILE_SENTINEL_PREFIX } from "./folder-source.mjs";
 
@@ -22,6 +22,7 @@ export class KnowledgeIndex {
     this.ocr = ocr;
     this.state = { version: 1, documents: {}, pendingDocumentReplacements: {} };
     this.lexicalCache = new Map();
+    this.queryEmbeddingCache = new Map();
     this.mutationQueue = Promise.resolve();
     this.writeQueue = Promise.resolve();
   }
@@ -31,6 +32,7 @@ export class KnowledgeIndex {
       const stored = await readFile(this.filePath, "utf8");
       const parsed = JSON.parse(this.cipher ? this.cipher.decryptText(stored) : stored);
       if (parsed?.version === 1 && parsed.documents && typeof parsed.documents === "object") {
+        unpackIndexVectorsInPlace(parsed);
         this.state = {
           ...parsed,
           pendingDocumentReplacements: parsed.pendingDocumentReplacements
@@ -101,13 +103,28 @@ export class KnowledgeIndex {
     if (!chunks.length) throw new Error("文档没有生成可检索片段。");
     let retrievalMode = "lexical";
     const bulkSource = sourceType === "folder" || sourceType === "code";
+    const curatedAnswerMeta = sourceType === "personal-card" ? metadata?.curatedAnswer : null;
+    const answerChunk = curatedAnswerMeta
+      ? (chunks.find((chunk) => isCuratedAnswerChunk(chunk, curatedAnswerMeta)) ?? chunks[0])
+      : null;
+    if (answerChunk && Array.isArray(metadata?.precomputedMultiVectors) && metadata.precomputedMultiVectors.length) {
+      applyPrecomputedMultiVectors(answerChunk, metadata.precomputedMultiVectors, metadata.precomputedEmbeddingModel);
+    }
     const embeddingChunks = bulkSource
       ? selectRepresentativeChunks(chunks, MAX_BULK_SOURCE_EMBEDDING_CHUNKS)
       : chunks;
     try {
-      if (!skipEmbedding) await this.embedChunks(embeddingChunks, {
-        totalBudgetMs: bulkSource ? BULK_INDEX_EMBEDDING_BUDGET_MS : DOCUMENT_INDEX_EMBEDDING_BUDGET_MS,
-      });
+      if (!skipEmbedding) {
+        if (answerChunk && curatedAnswerMeta) {
+          await this.embedCuratedCardChunk(answerChunk, metadata, {
+            totalBudgetMs: DOCUMENT_INDEX_EMBEDDING_BUDGET_MS,
+          });
+        } else {
+          await this.embedChunks(embeddingChunks, {
+            totalBudgetMs: bulkSource ? BULK_INDEX_EMBEDDING_BUDGET_MS : DOCUMENT_INDEX_EMBEDDING_BUDGET_MS,
+          });
+        }
+      }
     } catch (error) {
       console.warn("[knowledge] Embedding unavailable; indexed with BM25 only:", error?.publicMessage ?? error?.message ?? String(error));
     }
@@ -312,6 +329,7 @@ export class KnowledgeIndex {
       const previousState = this.state;
       this.state = { version: 1, documents: {}, pendingDocumentReplacements: {} };
       this.lexicalCache.clear();
+      this.queryEmbeddingCache.clear();
       try {
         await this.persist();
       } catch (error) {
@@ -340,22 +358,71 @@ export class KnowledgeIndex {
     const lexical = rankPreparedBm25(prepared.lexicalDocuments, prepared.normalized);
     let ranked = lexical;
     let retrievalMode = "lexical";
+    let semanticScores = null;
+    let aliasSemanticScores = null;
+    let followUpOnlyMatches = null;
     const embedded = prepared.chunks.filter((chunk) => Array.isArray(chunk.embedding) && chunk.embedding.length > 1);
     if (embedded.length) {
       try {
-        const queryResult = await this.aiService.embed([prepared.normalized], {
-          signal: options.signal,
-          timeoutMs: options.timeoutMs,
-        });
+        const normalizedKey = normalizeQueryEmbeddingCacheKey(prepared.normalized);
+        const runtimeEmbedModel = String(this.aiService.getRuntimeConfig?.()?.embeddingModel ?? "");
+        const cacheKey = normalizedKey ? `${runtimeEmbedModel}::${normalizedKey}` : "";
+        const now = Date.now();
+        const cached = cacheKey ? this.queryEmbeddingCache.get(cacheKey) : null;
+        let queryResult;
+        if (cached && now - cached.cachedAt <= 10 * 60_000) {
+          this.queryEmbeddingCache.delete(cacheKey);
+          this.queryEmbeddingCache.set(cacheKey, cached);
+          queryResult = cached.result;
+        } else {
+          if (cached) this.queryEmbeddingCache.delete(cacheKey);
+          queryResult = await this.aiService.embed([prepared.normalized], {
+            signal: options.signal,
+            timeoutMs: options.timeoutMs,
+          });
+          if (cacheKey && Array.isArray(queryResult?.vectors?.[0])) {
+            this.queryEmbeddingCache.set(cacheKey, { result: queryResult, cachedAt: Date.now() });
+            while (this.queryEmbeddingCache.size > 64) {
+              const oldestKey = this.queryEmbeddingCache.keys().next().value;
+              if (!oldestKey) break;
+              this.queryEmbeddingCache.delete(oldestKey);
+            }
+          }
+        }
         throwIfAborted(options.signal);
         const queryVector = normalizeVector(queryResult.vectors[0]);
         const compatibleEmbedded = embedded
           .filter((chunk) => chunk.embeddingModel === queryResult.model && chunk.embedding.length === queryVector.length);
         const semantic = compatibleEmbedded
-          .map((chunk) => ({ chunk, score: dotProduct(queryVector, chunk.embedding) }))
+          .map((chunk) => scoreChunkMultiVector(queryVector, chunk))
           .sort((left, right) => right.score - left.score);
         if (semantic.length) {
-          const partialEmbeddingCoverage = compatibleEmbedded.length < prepared.chunks.length;
+          semanticScores = new Map();
+          aliasSemanticScores = new Map();
+          followUpOnlyMatches = new Set();
+          for (const item of semantic) {
+            semanticScores.set(item.chunk.id, item.score);
+            const docKey = `doc:${item.chunk.documentId}`;
+            if (item.score > (semanticScores.get(docKey) ?? -Infinity)) {
+              semanticScores.set(docKey, item.score);
+            }
+            if (Number.isFinite(item.aliasScore)) {
+              aliasSemanticScores.set(item.chunk.id, item.aliasScore);
+              if (item.aliasScore > (aliasSemanticScores.get(docKey) ?? -Infinity)) {
+                aliasSemanticScores.set(docKey, item.aliasScore);
+              }
+            }
+            if (item.followUpOnlyMatch) {
+              followUpOnlyMatches.add(item.chunk.id);
+              followUpOnlyMatches.add(docKey);
+            }
+          }
+          const embeddedDocIds = new Set(compatibleEmbedded.map((c) => c.documentId));
+          const partialEmbeddingCoverage = prepared.chunks.some((c) =>
+            c.sourceType === "personal-card"
+              ? !embeddedDocIds.has(c.documentId)
+              : !semanticScores.has(c.id),
+          );
           ranked = reciprocalRankFusion(
             lexical,
             semantic,
@@ -370,7 +437,7 @@ export class KnowledgeIndex {
       }
     }
     throwIfAborted(options.signal);
-    return this.buildSearchResult(prepared.normalized, retrievalMode, ranked, limit);
+    return this.buildSearchResult(prepared.normalized, retrievalMode, ranked, limit, semanticScores, aliasSemanticScores, followUpOnlyMatches);
   }
 
   prepareSearch(query, knowledgeBaseIds, options = {}) {
@@ -390,7 +457,7 @@ export class KnowledgeIndex {
     return { normalized, lexicalDocuments, chunks: lexicalDocuments.map((document) => document.chunk) };
   }
 
-  buildSearchResult(query, retrievalMode, ranked, limit) {
+  buildSearchResult(query, retrievalMode, ranked, limit, semanticScores = null, aliasSemanticScores = null, followUpOnlyMatches = null) {
     const citations = [];
     const perSource = new Map();
     for (const item of ranked) {
@@ -409,8 +476,7 @@ export class KnowledgeIndex {
         &&answer.origin==="codex_curated_with_sources"&&answer.evidenceVerified===true
         &&answer.revision===metadata.personalRevision&&["ready","confirmed"].includes(answer.status)
         &&(answer.kind!=="personal"||answer.status==="confirmed")
-        &&typeof answer.answer==="string"&&answer.answer.length>=20
-        &&item.chunk.content.includes(answer.answer.slice(0,Math.min(80,answer.answer.length)));
+        &&isCuratedAnswerChunk(item.chunk, answer);
       citations.push({
         evidenceId: item.chunk.id,
         knowledgeBaseId: item.chunk.knowledgeBaseId,
@@ -423,9 +489,162 @@ export class KnowledgeIndex {
         ...(directAnswer?{personalRevision:metadata.personalRevision,curatedAnswer:{...answer,directAnswer:true}}:{}),
         snippet: item.chunk.content.slice(0, 1_000),
         score: Number(item.score.toFixed(6)),
+        ...(() => {
+          const semVal = semanticScores?.get(item.chunk.id) ?? semanticScores?.get(`doc:${item.chunk.documentId}`);
+          const aliasVal = aliasSemanticScores?.get(item.chunk.id) ?? aliasSemanticScores?.get(`doc:${item.chunk.documentId}`);
+          const fuOnly = Boolean(followUpOnlyMatches?.has(item.chunk.id) || followUpOnlyMatches?.has(`doc:${item.chunk.documentId}`));
+          return {
+            ...(Number.isFinite(semVal) ? { semanticScore: Number(semVal.toFixed(4)) } : {}),
+            ...(Number.isFinite(aliasVal) ? { aliasSemanticScore: Number(aliasVal.toFixed(4)) } : {}),
+            ...(fuOnly ? { followUpOnlyMatch: true } : {}),
+          };
+        })(),
       });
     }
     return { query, retrievalMode, citations };
+  }
+
+  async embedCuratedCardChunk(answerChunk, metadata, { totalBudgetMs = DOCUMENT_INDEX_EMBEDDING_BUDGET_MS } = {}) {
+    const anchors = buildCuratedCardAnchors(metadata);
+    if (!anchors.length) return;
+    const startedAt = Date.now();
+    const embeddedAnchors = [];
+    let resolvedModel = null;
+    for (let offset = 0; offset < anchors.length; offset += EMBEDDING_BATCH_SIZE) {
+      const remainingBudgetMs = totalBudgetMs - (Date.now() - startedAt);
+      if (remainingBudgetMs < 100) throw new Error("Embedding 入库超过时间预算，剩余片段改用 BM25。");
+      const batch = anchors.slice(offset, offset + EMBEDDING_BATCH_SIZE);
+      const result = await this.aiService.embed(
+        batch.map((anchor) => anchor.text.slice(0, 4_000)),
+        { timeoutMs: Math.min(INDEX_EMBEDDING_BATCH_TIMEOUT_MS, remainingBudgetMs) },
+      );
+      resolvedModel = result.model;
+      for (let i = 0; i < batch.length; i += 1) {
+        embeddedAnchors.push({
+          kind: batch[i].kind,
+          weight: batch[i].weight,
+          vector: normalizeVector(result.vectors[i]),
+        });
+      }
+    }
+    if (embeddedAnchors.length && resolvedModel) {
+      answerChunk.embedding = embeddedAnchors[0].vector;
+      answerChunk.embeddingModel = resolvedModel;
+      answerChunk.anchorEmbeddings = embeddedAnchors;
+    }
+  }
+
+  async compileMultiVectorAnchors({
+    knowledgeBaseIds = null,
+    documentIds = null,
+    force = false,
+    batchTimeoutMs = 10_000,
+    onProgress = null,
+  } = {}) {
+    return this.enqueueMutation(async () => {
+      const kbFilter = Array.isArray(knowledgeBaseIds) && knowledgeBaseIds.length ? new Set(knowledgeBaseIds) : null;
+      const docFilter = Array.isArray(documentIds) && documentIds.length ? new Set(documentIds) : null;
+      const runtimeModel = String(this.aiService.getRuntimeConfig?.()?.embeddingModel ?? "").trim();
+      const targets = [];
+      let skippedCards = 0;
+      for (const doc of Object.values(this.state.documents)) {
+        if (doc.sourceType !== "personal-card" || !doc.metadata?.curatedAnswer) continue;
+        if (kbFilter && !kbFilter.has(doc.knowledgeBaseId)) continue;
+        if (docFilter && !docFilter.has(doc.documentId)) continue;
+        const answerChunk = (doc.chunks ?? []).find((c) => isCuratedAnswerChunk(c, doc.metadata.curatedAnswer)) ?? doc.chunks?.[0];
+        if (!answerChunk) continue;
+        const expectedAnchors = buildCuratedCardAnchors(doc.metadata);
+        if (!expectedAnchors.length) continue;
+        const alreadyCompiled = !force
+          && Array.isArray(answerChunk.anchorEmbeddings)
+          && answerChunk.anchorEmbeddings.length === expectedAnchors.length
+          && Array.isArray(answerChunk.embedding)
+          && (!runtimeModel || answerChunk.embeddingModel === runtimeModel);
+        if (alreadyCompiled) {
+          skippedCards += 1;
+          continue;
+        }
+        targets.push({ doc, answerChunk, anchors: expectedAnchors });
+      }
+      if (!targets.length) {
+        return { compiledCards: 0, skippedCards, totalAnchors: 0, embeddingModel: runtimeModel || null };
+      }
+      const flatTasks = [];
+      for (const target of targets) {
+        target.collected = new Array(target.anchors.length);
+        for (let idx = 0; idx < target.anchors.length; idx += 1) {
+          flatTasks.push({ target, idx, anchor: target.anchors[idx] });
+        }
+      }
+      let resolvedModel = runtimeModel || null;
+      const batches = [];
+      for (let offset = 0; offset < flatTasks.length; offset += EMBEDDING_BATCH_SIZE) {
+        batches.push(flatTasks.slice(offset, offset + EMBEDDING_BATCH_SIZE));
+      }
+      let nextBatchIndex = 0;
+      let doneAnchors = 0;
+      const workerCount = Math.max(1, Math.min(4, batches.length));
+      const runBatchWithRetry = async (batch) => {
+        let lastErr = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            return await this.aiService.embed(
+              batch.map((item) => item.anchor.text.slice(0, 4_000)),
+              { timeoutMs: batchTimeoutMs },
+            );
+          } catch (err) {
+            lastErr = err;
+            if (err?.status === 401 || err?.status === 403 || err?.code === "ai_not_configured") throw err;
+            if (attempt < 2) {
+              await new Promise((res) => setTimeout(res, 350 * (attempt + 1)));
+            }
+          }
+        }
+        throw lastErr;
+      };
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextBatchIndex < batches.length) {
+            const currentIdx = nextBatchIndex;
+            nextBatchIndex += 1;
+            const batch = batches[currentIdx];
+            const result = await runBatchWithRetry(batch);
+            resolvedModel = result.model;
+            for (let i = 0; i < batch.length; i += 1) {
+              batch[i].target.collected[batch[i].idx] = {
+                kind: batch[i].anchor.kind,
+                weight: batch[i].anchor.weight,
+                vector: normalizeVector(result.vectors[i]),
+              };
+            }
+            doneAnchors += batch.length;
+            onProgress?.({ doneAnchors, totalAnchors: flatTasks.length });
+          }
+        }),
+      );
+      const touchedKbs = new Set();
+      for (const target of targets) {
+        for (const chunk of target.doc.chunks ?? []) {
+          if (chunk !== target.answerChunk) {
+            chunk.embedding = null;
+            chunk.embeddingModel = null;
+            delete chunk.anchorEmbeddings;
+          }
+        }
+        target.answerChunk.embedding = target.collected[0].vector;
+        target.answerChunk.embeddingModel = resolvedModel;
+        target.answerChunk.anchorEmbeddings = target.collected;
+        touchedKbs.add(target.doc.knowledgeBaseId);
+      }
+      for (const kbId of touchedKbs) this.rebuildLexicalCache(kbId);
+      await this.persist();
+      return {
+        compiledCards: targets.length,
+        skippedCards,
+        totalAnchors: flatTasks.length,
+        embeddingModel: resolvedModel,
+      };
+    });
   }
 
   async embedChunks(chunks, { totalBudgetMs = DOCUMENT_INDEX_EMBEDDING_BUDGET_MS } = {}) {
@@ -446,6 +665,7 @@ export class KnowledgeIndex {
   }
 
   rebuildLexicalCache(knowledgeBaseId = null) {
+    this.queryEmbeddingCache?.clear?.();
     const pendingByDocumentId = new Map(Object.values(this.state.pendingDocumentReplacements ?? {})
       .filter((pending) => pending?.metadataCommitted !== true
         && isIndexDocument(pending?.previousDocument, pending?.documentId))
@@ -454,6 +674,7 @@ export class KnowledgeIndex {
     // Continue serving the prior snapshot until the replacement is committed.
     const searchableDocuments = Object.values(this.state.documents)
       .map((document) => pendingByDocumentId.get(document.documentId) ?? document);
+    const searchableById = new Map(searchableDocuments.map((document) => [document.documentId, document]));
     const targetIds = knowledgeBaseId
       ? [knowledgeBaseId]
       : [...new Set(searchableDocuments.map((document) => document.knowledgeBaseId))];
@@ -462,7 +683,7 @@ export class KnowledgeIndex {
       const chunks = searchableDocuments
         .filter((document) => document.knowledgeBaseId === targetId)
         .flatMap((document) => document.chunks ?? []);
-      if (chunks.length) this.lexicalCache.set(targetId, prepareLexicalDocuments(chunks));
+      if (chunks.length) this.lexicalCache.set(targetId, prepareLexicalDocuments(chunks, searchableById));
       else this.lexicalCache.delete(targetId);
     }
   }
@@ -475,11 +696,8 @@ export class KnowledgeIndex {
 
   async persist() {
     const operation = this.writeQueue.catch(() => undefined).then(async () => {
-      await mkdir(dirname(this.filePath), { recursive: true });
-      const temporaryPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
-      const serialized = `${JSON.stringify(this.state)}\n`;
-      await writeFile(temporaryPath, this.cipher ? this.cipher.encryptText(serialized) : serialized, { mode: 0o600 });
-      await rename(temporaryPath, this.filePath);
+      const serialized = `${serializeIndexStateCompact(this.state)}\n`;
+      await writeFileAtomic(this.filePath, this.cipher ? this.cipher.encryptText(serialized) : serialized, { mode: 0o600 });
     });
     this.writeQueue = operation.catch(() => undefined);
     return operation;
@@ -588,8 +806,12 @@ function parseFolderFileBoundary(paragraph) {
   }
 }
 
+function normalizeFormattedNumbers(value) {
+  return String(value ?? "").replace(/(\d),(?=\d{3}(?:,\d{3})*(?!\d))/gu, "$1");
+}
+
 function tokenize(input) {
-  const tokens = String(input ?? "").normalize("NFKC").toLowerCase().match(/[a-z0-9][a-z0-9_+.#-]{1,}|[\p{Script=Han}]/gu) ?? [];
+  const tokens = normalizeFormattedNumbers(input).normalize("NFKC").toLowerCase().match(/[a-z0-9][a-z0-9_+.#-]{1,}|[\p{Script=Han}]/gu) ?? [];
   const result = [];
   let previousHan = null;
   for (const token of tokens) {
@@ -605,34 +827,342 @@ function tokenize(input) {
   return result;
 }
 
-function rankBm25(chunks, query) {
-  return rankPreparedBm25(prepareLexicalDocuments(chunks), query);
+const STOPWORD_HAN_UNIGRAMS = new Set([
+  "的", "了", "是", "在", "有", "哪", "些", "什", "么", "为", "怎", "样", "何",
+  "吗", "呢", "啊", "吧", "嘛", "呀", "和", "与", "跟", "对", "把", "被", "你",
+  "我", "它", "这", "那", "个", "里", "中", "上", "下", "请", "问", "讲", "说",
+]);
+
+const STOPWORD_HAN_BIGRAMS = new Set([
+  "什么", "怎么", "如何", "怎样", "为何", "为什么", "哪些", "有哪", "相比",
+  "有什么", "区别", "优势", "心优", "核心", "介绍", "讲讲", "说说", "聊聊",
+  "一下", "可以", "能否", "能不能", "是不是", "请问", "项目", "里面",
+]);
+
+const LEXICAL_ANCHOR_STOPWORDS_RE = /(?:请问|请|麻烦|帮我|我看|简历(?:里|上|中)?|刚才|前面|接下来|想问|问一下|能不能|能否|跟我们|给我们|你们|咱们|我们|那个|这个|一下|项目|怎么(?:样)?|如何|怎样|什么|为什么|为何|介绍(?:一下)?|讲讲|讲一下|说说|说一下|聊聊|聊一下|简单|详细|展开|到底|本质上|有没有|可以|具体|是否|你的|你|我|它|吗|么|呢|啊|吧|的|了|是|在)/gu;
+
+function isCuratedAnswerChunk(chunk, answer) {
+  return Boolean(
+    chunk
+    && chunk.sourceType === "personal-card"
+    && typeof answer?.answer === "string"
+    && answer.answer.length >= 20
+    && chunk.content.includes(answer.answer.slice(0, Math.min(80, answer.answer.length))),
+  );
 }
 
-function prepareLexicalDocuments(chunks) {
+export function buildCuratedCardAnchors(metadata) {
+  const answer = metadata?.curatedAnswer;
+  if (!answer || typeof answer.question !== "string" || !answer.question.trim()) return [];
+  const project = String(answer.project ?? metadata?.project ?? "").trim();
+  const projectPrefix = project && !project.startsWith("bagu-") ? `${project} ` : "";
+  const quick = String(answer.spokenAnswers?.quick || answer.answer || "").trim().slice(0, 240);
+  const anchors = [
+    {
+      kind: "primary",
+      weight: 1.0,
+      text: `${projectPrefix}${answer.title ?? ""}\n${answer.question}\n${quick}`.trim(),
+    },
+  ];
+  const seen = new Set([answer.question.trim().toLowerCase()]);
+  for (const rawAlias of (answer.aliases ?? []).slice(0, 14)) {
+    const clean = String(rawAlias ?? "").trim();
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    anchors.push({
+      kind: "alias",
+      weight: 1.0,
+      text: `${projectPrefix}${clean}`.trim(),
+    });
+    if (anchors.filter((a) => a.kind === "alias").length >= 14) break;
+  }
+  for (const rawFollowUp of (answer.followUps ?? []).slice(0, 4)) {
+    const clean = String(rawFollowUp ?? "").trim();
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    anchors.push({
+      kind: "followup",
+      weight: 0.82,
+      text: `${projectPrefix}${clean}`.trim(),
+    });
+  }
+  return anchors;
+}
+
+function applyPrecomputedMultiVectors(answerChunk, multiVectors, model = "precomputed-v1") {
+  const valid = [];
+  for (const entry of multiVectors) {
+    if (!Array.isArray(entry?.vector) || entry.vector.length < 2) continue;
+    try {
+      valid.push({
+        kind: entry.kind === "followup" ? "followup" : entry.kind === "primary" ? "primary" : "alias",
+        weight: typeof entry.weight === "number" && Number.isFinite(entry.weight) ? entry.weight : (entry.kind === "followup" ? 0.82 : 1.0),
+        vector: normalizeVector(entry.vector),
+      });
+    } catch {
+      // Ignore malformed precomputed vector entries.
+    }
+  }
+  if (!valid.length) return;
+  answerChunk.embedding = valid[0].vector;
+  answerChunk.embeddingModel = String(model || "precomputed-v1");
+  answerChunk.anchorEmbeddings = valid;
+}
+
+function scoreChunkMultiVector(queryVector, chunk) {
+  let bestDirectScore = dotProduct(queryVector, chunk.embedding);
+  let bestAliasScore = chunk.sourceType === "personal-card" ? bestDirectScore : null;
+  let bestFollowUpRaw = -Infinity;
+  let bestFollowUpWeighted = -Infinity;
+  if (Array.isArray(chunk.anchorEmbeddings) && chunk.anchorEmbeddings.length) {
+    for (const anchor of chunk.anchorEmbeddings) {
+      if (!Array.isArray(anchor?.vector) || anchor.vector.length !== queryVector.length) continue;
+      const rawSim = dotProduct(queryVector, anchor.vector);
+      const weight = typeof anchor.weight === "number" && Number.isFinite(anchor.weight)
+        ? anchor.weight
+        : (anchor.kind === "followup" ? 0.82 : 1.0);
+      const weighted = rawSim * weight;
+      if (anchor.kind === "followup") {
+        if (rawSim > bestFollowUpRaw) bestFollowUpRaw = rawSim;
+        if (weighted > bestFollowUpWeighted) bestFollowUpWeighted = weighted;
+      } else {
+        if (weighted > bestDirectScore) bestDirectScore = weighted;
+        if (bestAliasScore === null || rawSim > bestAliasScore) {
+          bestAliasScore = rawSim;
+        }
+      }
+    }
+  }
+  const followUpOnlyMatch = bestFollowUpRaw > bestDirectScore + 0.045
+    && (bestFollowUpWeighted > bestDirectScore || bestFollowUpRaw >= 0.88);
+  const bestScore = followUpOnlyMatch
+    ? Math.max(bestDirectScore * 0.88, Math.min(bestFollowUpWeighted, bestDirectScore * 0.45 + bestFollowUpRaw * 0.36))
+    : Math.max(bestDirectScore, bestFollowUpWeighted);
+  return { chunk, score: bestScore, aliasScore: bestAliasScore, followUpOnlyMatch };
+}
+
+const COMPACT_VEC_I16_PREFIX = "i16:";
+
+function packUnitVectorI16(vec) {
+  if (!Array.isArray(vec) || vec.length < 2) return vec;
+  const i16 = new Int16Array(vec.length);
+  for (let i = 0; i < vec.length; i += 1) {
+    const v = Number(vec[i]);
+    if (!Number.isFinite(v) || v < -1.05 || v > 1.05) return vec;
+    i16[i] = Math.max(-32767, Math.min(32767, Math.round(v * 32767)));
+  }
+  return `${COMPACT_VEC_I16_PREFIX}${Buffer.from(i16.buffer, i16.byteOffset, i16.byteLength).toString("base64")}`;
+}
+
+function unpackUnitVectorI16(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== "string" || !raw.startsWith(COMPACT_VEC_I16_PREFIX)) return null;
+  const buf = Buffer.from(raw.slice(COMPACT_VEC_I16_PREFIX.length), "base64");
+  const len = Math.floor(buf.byteLength / 2);
+  if (len < 2) return null;
+  const out = new Array(len);
+  for (let i = 0; i < len; i += 1) {
+    out[i] = buf.readInt16LE(i * 2) / 32767;
+  }
+  return out;
+}
+
+function packDocVectors(doc) {
+  if (!doc || typeof doc !== "object") return doc;
+  const hasAnyVec = Array.isArray(doc.chunks) && doc.chunks.some((c) => Array.isArray(c?.embedding) || Array.isArray(c?.anchorEmbeddings));
+  const hasPrecomputedMeta = Array.isArray(doc.metadata?.precomputedMultiVectors);
+  if (!hasAnyVec && !hasPrecomputedMeta) return doc;
+  return {
+    ...doc,
+    ...(hasPrecomputedMeta
+      ? {
+          metadata: {
+            ...doc.metadata,
+            precomputedMultiVectors: doc.metadata.precomputedMultiVectors.map((a) =>
+              Array.isArray(a?.vector) ? { ...a, vector: packUnitVectorI16(a.vector) } : a,
+            ),
+          },
+        }
+      : {}),
+    ...(Array.isArray(doc.chunks)
+      ? {
+          chunks: doc.chunks.map((chunk) => {
+            if (!Array.isArray(chunk?.embedding) && !Array.isArray(chunk?.anchorEmbeddings)) return chunk;
+            return {
+              ...chunk,
+              ...(Array.isArray(chunk.embedding) ? { embedding: packUnitVectorI16(chunk.embedding) } : {}),
+              ...(Array.isArray(chunk.anchorEmbeddings)
+                ? {
+                    anchorEmbeddings: chunk.anchorEmbeddings.map((a) =>
+                      Array.isArray(a?.vector) ? { ...a, vector: packUnitVectorI16(a.vector) } : a,
+                    ),
+                  }
+                : {}),
+            };
+          }),
+        }
+      : {}),
+  };
+}
+
+function unpackDocVectorsInPlace(doc) {
+  if (!doc || typeof doc !== "object") return;
+  if (Array.isArray(doc.metadata?.precomputedMultiVectors)) {
+    for (const a of doc.metadata.precomputedMultiVectors) {
+      if (typeof a?.vector === "string") a.vector = unpackUnitVectorI16(a.vector);
+    }
+  }
+  if (!Array.isArray(doc.chunks)) return;
+  for (const chunk of doc.chunks) {
+    if (!chunk || typeof chunk !== "object") continue;
+    if (typeof chunk.embedding === "string") {
+      chunk.embedding = unpackUnitVectorI16(chunk.embedding);
+    }
+    if (Array.isArray(chunk.anchorEmbeddings)) {
+      for (const a of chunk.anchorEmbeddings) {
+        if (typeof a?.vector === "string") a.vector = unpackUnitVectorI16(a.vector);
+      }
+    }
+  }
+}
+
+function unpackIndexVectorsInPlace(state) {
+  if (!state || typeof state !== "object") return;
+  for (const doc of Object.values(state.documents ?? {})) {
+    unpackDocVectorsInPlace(doc);
+  }
+  for (const pending of Object.values(state.pendingDocumentReplacements ?? {})) {
+    if (pending?.previousDocument) unpackDocVectorsInPlace(pending.previousDocument);
+  }
+}
+
+function serializeIndexStateCompact(state) {
+  const packedDocs = {};
+  for (const [docId, doc] of Object.entries(state.documents ?? {})) {
+    packedDocs[docId] = packDocVectors(doc);
+  }
+  const packedPending = {};
+  for (const [token, pending] of Object.entries(state.pendingDocumentReplacements ?? {})) {
+    packedPending[token] = pending?.previousDocument
+      ? { ...pending, previousDocument: packDocVectors(pending.previousDocument) }
+      : pending;
+  }
+  return JSON.stringify({
+    ...state,
+    documents: packedDocs,
+    pendingDocumentReplacements: packedPending,
+  });
+}
+
+function extractLexicalCoreTerms(value, project = "") {
+  let clean = normalizeFormattedNumbers(value).normalize("NFKC").toLowerCase();
+  if (project) clean = clean.split(String(project).toLowerCase()).join(" ");
+  clean = clean.replace(LEXICAL_ANCHOR_STOPWORDS_RE, " ");
+  const out = new Set(clean.match(/[a-z0-9_+.#-]{2,}/gu) ?? []);
+  for (const seq of clean.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
+    if (seq.length === 2) {
+      if (!STOPWORD_HAN_BIGRAMS.has(seq)) out.add(seq);
+      continue;
+    }
+    for (let i = 0; i < seq.length - 1; i += 1) {
+      const bg = seq.slice(i, i + 2);
+      if (!STOPWORD_HAN_BIGRAMS.has(bg)) out.add(bg);
+    }
+  }
+  return out;
+}
+
+function lexicalTermWeight(term) {
+  if (/[a-z0-9]/u.test(term)) return 1.85;
+  if (term.length === 1) return STOPWORD_HAN_UNIGRAMS.has(term) ? 0.18 : 0.42;
+  if (STOPWORD_HAN_BIGRAMS.has(term)) return 0.28;
+  return 1.0;
+}
+
+function prepareLexicalDocuments(chunks, documentsById = null) {
   return chunks.map((chunk) => {
-    const tokens = tokenize(`${chunk.title} ${chunk.content}`);
+    const doc = documentsById?.get(chunk.documentId) ?? null;
+    const answer = doc?.metadata?.curatedAnswer ?? null;
+    const isAnswerChunk = isCuratedAnswerChunk(chunk, answer);
+    const extraAnchorText = isAnswerChunk && answer
+      ? ` ${answer.title ?? ""} ${answer.question ?? ""} ${(answer.aliases ?? []).join(" ")}`
+      : "";
+    const tokens = tokenize(`${chunk.title} ${chunk.content}${extraAnchorText}`);
     const frequencies = new Map();
     for (const token of tokens) frequencies.set(token, (frequencies.get(token) ?? 0) + 1);
-    return { chunk, length: tokens.length, frequencies, titleTokens: new Set(tokenize(chunk.title)) };
+    const anchorCoreSets = isAnswerChunk && answer
+      ? [answer.question, ...(answer.aliases ?? [])]
+          .map((phrase) => extractLexicalCoreTerms(phrase, answer.project))
+          .filter((set) => set.size >= 2)
+      : null;
+    const isNonAnswerPersonalChunk = chunk.sourceType === "personal-card" && Boolean(answer) && !isAnswerChunk;
+    return {
+      chunk,
+      length: tokens.length,
+      frequencies,
+      titleTokens: new Set(tokenize(`${chunk.title}${isAnswerChunk && answer?.title ? ` ${answer.title}` : ""}`)),
+      anchorCoreSets,
+      project: answer?.project ?? doc?.metadata?.project ?? "",
+      isNonAnswerPersonalChunk,
+    };
   });
 }
 
 function rankPreparedBm25(documents, query) {
   const terms = [...new Set(tokenize(query))];
+  if (!terms.length || !documents.length) return [];
   const documentFrequency = new Map();
-  for (const document of documents) for (const term of document.frequencies.keys()) documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1);
-  const averageLength = documents.length ? documents.reduce((sum, document) => sum + document.length, 0) / documents.length : 1;
+  for (const term of terms) {
+    let df = 0;
+    for (let i = 0; i < documents.length; i += 1) {
+      if (documents[i].frequencies.has(term)) df += 1;
+    }
+    if (df > 0) documentFrequency.set(term, df);
+  }
+  const averageLength = documents.reduce((sum, document) => sum + document.length, 0) / documents.length;
+  let queryCoreCache = null;
+  const getQueryCore = (project) => {
+    const key = String(project || "").toLowerCase();
+    queryCoreCache ??= new Map();
+    if (!queryCoreCache.has(key)) queryCoreCache.set(key, extractLexicalCoreTerms(query, key));
+    return queryCoreCache.get(key);
+  };
   return documents.flatMap((document) => {
     let score = 0;
+    let matchedSpecificTitle = false;
     for (const term of terms) {
       const frequency = document.frequencies.get(term) ?? 0;
       if (!frequency) continue;
-      const idf = Math.log(1 + (documents.length - (documentFrequency.get(term) ?? 0) + 0.5) / ((documentFrequency.get(term) ?? 0) + 0.5));
-      score += idf * ((frequency * 2.45) / (frequency + 1.45 * (0.28 + 0.72 * document.length / averageLength)));
+      const df = documentFrequency.get(term) ?? 0;
+      const idf = Math.log(1 + (documents.length - df + 0.5) / (df + 0.5));
+      const weight = lexicalTermWeight(term);
+      score += weight * idf * ((frequency * 2.45) / (frequency + 1.45 * (0.28 + 0.72 * document.length / averageLength)));
+      if (weight >= 0.9 && document.titleTokens.has(term)) matchedSpecificTitle = true;
     }
     if (score <= 0) return [];
-    return [{ chunk: document.chunk, score: score * (terms.some((term) => document.titleTokens.has(term)) ? 1.18 : 1) }];
+    let multiplier = matchedSpecificTitle ? 1.22 : (terms.some((term) => document.titleTokens.has(term)) ? 1.08 : 1);
+    if (document.anchorCoreSets?.length) {
+      const qCore = getQueryCore(document.project);
+      if (qCore.size >= 2) {
+        let bestAlias = 0;
+        for (const anchorSet of document.anchorCoreSets) {
+          let hits = 0;
+          for (const t of qCore) if (anchorSet.has(t)) hits += 1;
+          if (hits >= 2) {
+            const qCov = hits / qCore.size;
+            const aCov = hits / anchorSet.size;
+            const f1 = (2 * qCov * aCov) / Math.max(1e-6, qCov + aCov);
+            const cov = Math.max(f1, aCov * 0.92);
+            if (cov > bestAlias) bestAlias = cov;
+          }
+        }
+        if (bestAlias > 0) multiplier *= 1 + 0.55 * bestAlias;
+      }
+    }
+    if (document.isNonAnswerPersonalChunk) multiplier *= 0.62;
+    return [{ chunk: document.chunk, score: score * multiplier }];
   }).sort((left, right) => right.score - left.score);
 }
 
@@ -655,12 +1185,20 @@ function throwIfAborted(signal) {
 
 function reciprocalRankFusion(lexical, semantic, weights = {}) {
   const combined = new Map();
-  const add = (items, weight) => items.slice(0, 200).forEach((item, index) => {
+  const add = (items, weight, bonusFn = null) => items.slice(0, 200).forEach((item, index) => {
     const existing = combined.get(item.chunk.id);
-    combined.set(item.chunk.id, { chunk: item.chunk, score: (existing?.score ?? 0) + weight / (61 + index) });
+    const bonus = bonusFn ? bonusFn(item) : 0;
+    combined.set(item.chunk.id, { chunk: item.chunk, score: (existing?.score ?? 0) + weight / (61 + index) + bonus });
   });
   add(lexical, weights.lexical ?? 0.44);
-  add(semantic, weights.semantic ?? 0.56);
+  const allowAliasBonus = weights.semantic === undefined;
+  add(
+    semantic,
+    weights.semantic ?? 0.56,
+    allowAliasBonus
+      ? (item) => (Number.isFinite(item.aliasScore) && item.aliasScore >= 0.64 ? item.aliasScore * 0.0048 : 0)
+      : null,
+  );
   return [...combined.values()].sort((left, right) => right.score - left.score);
 }
 
@@ -669,4 +1207,15 @@ function promoteRankedItem(ranked, item) {
   if (index === 0) return ranked;
   const promoted = index >= 0 ? ranked[index] : item;
   return [promoted, ...ranked.filter((candidate) => candidate.chunk.id !== promoted.chunk.id)];
+}
+
+function normalizeQueryEmbeddingCacheKey(value) {
+  return String(value ?? "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[？?。！!，,、；;：:\s]+$/gu, "")
+    .replace(/(?:啊|呢|吧|嘛|呃|嗯)+$/gu, "")
+    .replace(/[？?。！!，,、；;：:\s]+$/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
 }

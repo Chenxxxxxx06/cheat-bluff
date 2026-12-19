@@ -25,9 +25,6 @@ export function buildInterviewArchive(interview) {
   return {schemaVersion:1,exportedAt:new Date().toISOString(),record:structuredClone(interview),timeline:interviewTimeline(interview),
     limitations:['语音内容为转写文字，未保存原始音频。','AI 参考回答不代表候选人实际发言或已确认贡献。','未保存截图图像；保留提问是否携带截图的标记。']};
 }
-export function visibleInterviews(records) {
-  return records.filter(record => !record.deletedAt);
-}
 export async function recoverInterruptedInterviews(store) {
   if(!store.state.interviews.some(r=>r.status==='in_progress'))return;
   await store.update(state=>{
