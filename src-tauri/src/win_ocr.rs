@@ -158,7 +158,7 @@ pub fn recognize_image_bytes(bytes: &[u8]) -> Result<String> {
     }
     let rgba = img.to_rgba8();
     let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in rgba.as_raw().chunks_exact(4) {
+    for px in rgba.as_raw().as_chunks::<4>().0 {
         bgra.push(px[2]);
         bgra.push(px[1]);
         bgra.push(px[0]);

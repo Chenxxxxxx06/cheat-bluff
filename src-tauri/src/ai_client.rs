@@ -112,6 +112,12 @@ pub struct AiClient {
     http: Client,
 }
 
+impl Default for AiClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AiClient {
     pub fn new() -> Self {
         let http = Client::builder()

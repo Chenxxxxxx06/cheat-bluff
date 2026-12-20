@@ -22,6 +22,11 @@ interface TranscriptRow {
   isFinal: boolean;
 }
 
+interface FollowUpChip {
+  question: string;
+  hint: string;
+}
+
 interface AnswerTurnView {
   requestId: string;
   messageId: string;
@@ -32,7 +37,24 @@ interface AnswerTurnView {
   answerLength?: string;
   latencyMs?: number;
   error?: string;
-  followUps: string[];
+  followUps: FollowUpChip[];
+}
+
+function parseFollowUpChips(raw: unknown): FollowUpChip[] {
+  if (!Array.isArray(raw)) return [];
+  const out: FollowUpChip[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const s = item.trim();
+      if (s) out.push({ question: s, hint: s });
+    } else if (item && typeof item === "object") {
+      const rec = item as { question?: unknown; hint?: unknown };
+      const q = String(rec.question ?? "").trim();
+      const h = String(rec.hint ?? q).trim();
+      if (q) out.push({ question: q, hint: h || q });
+    }
+  }
+  return out;
 }
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -218,7 +240,7 @@ export function OverlayView() {
                     latencyMs: typeof ev.latencyMs === "number" ? ev.latencyMs : t.latencyMs,
                     error: ev.error ? String(ev.error) : undefined,
                     followUps: Array.isArray(ev.nextFollowUps)
-                      ? (ev.nextFollowUps as string[])
+                      ? parseFollowUpChips(ev.nextFollowUps)
                       : t.followUps,
                   }
                 : t,
@@ -540,7 +562,10 @@ export function OverlayView() {
                     </button>
                     {turn.followUps.map((fq, fIdx) => {
                       const isHot = (hotFollowUps[turn.messageId] ?? []).some(
-                        (hq) => hq.includes(fq.replace(/…$/, "")) || fq.includes(hq.slice(0, 12)),
+                        (hq) =>
+                          hq === fq.question ||
+                          hq.includes(fq.question) ||
+                          fq.question.includes(hq),
                       );
                       return (
                         <button
@@ -552,11 +577,15 @@ export function OverlayView() {
                               ? { borderColor: "rgba(48, 209, 88, 0.55)" }
                               : undefined
                           }
-                          title={isHot ? "热槽已预热，点击毫秒级秒答" : "点击追问"}
+                          title={
+                            isHot
+                              ? `热槽已预热，点击毫秒级秒答：${fq.question}`
+                              : fq.question
+                          }
                           onClick={() =>
                             void api
                               .triggerAnswer({
-                                text: fq,
+                                text: fq.question,
                                 parentMessageId: turn.messageId,
                                 useLatestTranscript: false,
                               })
@@ -564,7 +593,7 @@ export function OverlayView() {
                           }
                         >
                           {isHot ? <Zap size={10} style={{ marginRight: 3, verticalAlign: -1 }} /> : null}
-                          {fq}
+                          {fq.hint}
                         </button>
                       );
                     })}
@@ -640,7 +669,9 @@ export function OverlayView() {
                     className="overlay-chip"
                     style={{ padding: "1px 7px", fontSize: 10.5, flexShrink: 0 }}
                     onClick={() =>
-                      void api.triggerAnswer({ text: t.text, useLatestTranscript: false }).catch(() => {})
+                      void api
+                        .triggerAnswer({ text: t.text, useLatestTranscript: false })
+                        .catch((e) => showNotice(String(e)))
                     }
                   >
                     回答

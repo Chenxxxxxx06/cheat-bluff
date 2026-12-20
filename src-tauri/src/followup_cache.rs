@@ -51,7 +51,33 @@ impl FollowUpHotCache {
         expected_parent_id: Option<&str>,
         answer_length: &str,
     ) -> Option<(String, String)> {
-        let q_terms: HashSet<String> = tokenize_query(question).into_iter().collect();
+        let trimmed = question.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let pick_text = |slot: &HotFollowUpSlot| -> (String, String) {
+            let text = match answer_length {
+                "quick" if !slot.answer_quick.is_empty() => slot.answer_quick.clone(),
+                "deep" if !slot.answer_deep.is_empty() => slot.answer_deep.clone(),
+                _ if !slot.answer_standard.is_empty() => slot.answer_standard.clone(),
+                _ => slot.answer_quick.clone(),
+            };
+            (slot.question.clone(), text)
+        };
+
+        // Fast exact match (e.g. clicking a follow-up chip that sends the full untruncated question)
+        for slot in &self.slots {
+            if let Some(pid) = expected_parent_id {
+                if slot.parent_message_id != pid {
+                    continue;
+                }
+            }
+            if slot.question.trim() == trimmed {
+                return Some(pick_text(slot));
+            }
+        }
+
+        let q_terms: HashSet<String> = tokenize_query(trimmed).into_iter().collect();
         if q_terms.len() < 2 {
             return None;
         }
@@ -76,15 +102,7 @@ impl FollowUpHotCache {
                 best = Some((slot, f1));
             }
         }
-        best.map(|(slot, _)| {
-            let text = match answer_length {
-                "quick" if !slot.answer_quick.is_empty() => slot.answer_quick.clone(),
-                "deep" if !slot.answer_deep.is_empty() => slot.answer_deep.clone(),
-                _ if !slot.answer_standard.is_empty() => slot.answer_standard.clone(),
-                _ => slot.answer_quick.clone(),
-            };
-            (slot.question.clone(), text)
-        })
+        best.map(|(slot, _)| pick_text(slot))
     }
 
     pub fn list_hints(&self, parent_message_id: &str) -> Vec<HashMap<String, String>> {
@@ -106,7 +124,7 @@ pub fn compact_micro_hint(raw: &str, max_chars: usize) -> String {
     let clean = raw
         .replace('`', "")
         .trim()
-        .trim_end_matches(|c: char| matches!(c, '？' | '?' | '。' | '！' | '!' | '；' | ';'))
+        .trim_end_matches(['？', '?', '。', '！', '!', '；', ';'])
         .to_string();
     let chars: Vec<char> = clean.chars().collect();
     if chars.len() <= max_chars {

@@ -550,6 +550,16 @@ fn compatible_hosts(prev: &str, next: &str) -> bool {
     is_aliyun(&ha) && is_aliyun(&hb)
 }
 
+/// Logical overlay window position and dimensions persisted across live sessions.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// Desktop preferences persisted to `cheater-desktop-v1.json` (preserving all existing keys).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -570,6 +580,8 @@ pub struct DesktopPrefs {
     pub overlay_opacity: f32,
     #[serde(default = "default_overlay_font_size")]
     pub overlay_font_size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_bounds: Option<OverlayBounds>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -635,6 +647,7 @@ impl Default for DesktopPrefs {
             default_answer_length: default_answer_length(),
             overlay_opacity: default_overlay_opacity(),
             overlay_font_size: default_overlay_font_size(),
+            overlay_bounds: None,
             extra: Map::new(),
         }
     }
@@ -872,7 +885,7 @@ impl InterviewBudgetStore {
 
         let ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let nonce = Uuid::new_v4().to_string();
-        let mut params = vec![
+        let mut params = [
             ("AccessKeyId", ak_id.to_string()),
             ("Action", "QueryAccountBalance".to_string()),
             ("Format", "JSON".to_string()),

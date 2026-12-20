@@ -10,9 +10,10 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build",
+    "tauri:build": "node ./tools/tauri-build-clean.mjs",
     "test:frontend": "node --test ./tools/contracts.test.mjs",
-    "verify:public": "node ./tools/audit-public.mjs"
+    "verify:public": "node ./tools/audit-public.mjs",
+    "verify:binary": "node ./tools/verify-binary-hygiene.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",

@@ -66,7 +66,7 @@ pub fn build_study_cues(card: &PersonalCard) -> StudyCues {
         .unwrap_or(&card.summary)
         .trim();
     let sentences: Vec<&str> = base
-        .split(|c| matches!(c, '。' | '！' | '？' | '!' | '?' | '\n'))
+        .split(['。', '！', '？', '!', '?', '\n'])
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
@@ -83,7 +83,7 @@ pub fn build_study_cues(card: &PersonalCard) -> StudyCues {
     }
     for s in sentences.iter().skip(1) {
         let clause = s
-            .split(|c| matches!(c, '，' | ',' | '；' | ';' | '：' | ':'))
+            .split(['，', ',', '；', ';', '：', ':'])
             .next()
             .unwrap_or("")
             .trim();
@@ -180,7 +180,7 @@ pub fn analyze_jd_readiness(cards: &[&PersonalCard], jd_text: &str) -> JdReadine
         }
     }
     let mut ranked_proj: Vec<_> = proj_scores.into_iter().collect();
-    ranked_proj.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    ranked_proj.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
 
     let mut drills = Vec::new();
     for (proj, (_, qs)) in ranked_proj.into_iter().take(3) {

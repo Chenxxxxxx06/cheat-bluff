@@ -25,12 +25,14 @@ use crate::audio::{
 use crate::crypto::{LocalDataCipher, OsCryptStore};
 use crate::export::{build_interview_export_html, build_interview_export_markdown};
 use crate::extractors::{extract_document_bytes, scan_folder_safe};
-use crate::knowledge::{import_curated_package, sha256_hex, KnowledgeIndex, SearchHit};
+use crate::knowledge::{
+    import_curated_package, resolve_allowed_document_ids, sha256_hex, KnowledgeIndex, SearchHit,
+};
 use crate::prompts::build_preparation_system_prompt;
 use crate::realtime::{RealtimeManager, SessionSnapshot, TriggerAnswerInput};
 use crate::settings::{
     resolve_user_data_dir, AiSettingsStore, BudgetAssumptions, BudgetEstimate, DesktopPrefs,
-    DesktopPrefsStore, InterviewBudgetStore, PublicAiSettings, SaveAiSettingsInput,
+    DesktopPrefsStore, InterviewBudgetStore, OverlayBounds, PublicAiSettings, SaveAiSettingsInput,
 };
 use crate::store::{
     iso_now, InterviewRecord, PersonalCard, PersonalFeedback, PersonalProfile, PersonalSource,
@@ -49,6 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -70,6 +73,8 @@ pub struct AppState {
     pub overlay_passive: Arc<Mutex<bool>>,
     pub own_hwnds: Arc<Mutex<Vec<isize>>>,
     pub meter_handle: Arc<Mutex<Option<DualAudioCaptureHandle>>>,
+    pub overlay_bounds_save_seq: Arc<AtomicU64>,
+    pub is_shutting_down: Arc<AtomicBool>,
 }
 
 fn window_hwnd(win: &WebviewWindow) -> isize {
@@ -391,6 +396,183 @@ pub fn compute_overlay_logical_bounds(
     (ov_x, ov_y, ov_w, ov_h)
 }
 
+/// Clamp saved logical overlay bounds strictly inside a single monitor's physical work area
+/// (converted via DPI `scale_factor`) so the overlay can never spawn off-screen or collapsed.
+pub fn clamp_overlay_bounds_to_work_area(
+    saved: OverlayBounds,
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: u32,
+    phys_h: u32,
+    scale_factor: f64,
+) -> OverlayBounds {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let lx = phys_x as f64 / scale;
+    let ly = phys_y as f64 / scale;
+    let lw = (phys_w as f64 / scale).max(400.0);
+    let lh = (phys_h as f64 / scale).max(400.0);
+
+    if !saved.x.is_finite()
+        || !saved.y.is_finite()
+        || !saved.width.is_finite()
+        || !saved.height.is_finite()
+        || saved.width <= 0.0
+        || saved.height <= 0.0
+    {
+        let (x, y, width, height) =
+            compute_overlay_logical_bounds(phys_x, phys_y, phys_w, phys_h, scale);
+        return OverlayBounds {
+            x,
+            y,
+            width,
+            height,
+        };
+    }
+
+    let min_w = 340.0_f64.min(lw);
+    let max_w = (lw - 16.0).max(min_w);
+    let width = saved.width.clamp(min_w, max_w);
+
+    let min_h = 320.0_f64.min(lh);
+    let max_h = (lh - 16.0).max(min_h);
+    let height = saved.height.clamp(min_h, max_h);
+
+    let min_x = lx + 4.0;
+    let max_x = (lx + lw - width - 4.0).max(min_x);
+    let x = saved.x.clamp(min_x, max_x);
+
+    let min_y = ly + 4.0;
+    let max_y = (ly + lh - height - 4.0).max(min_y);
+    let y = saved.y.clamp(min_y, max_y);
+
+    OverlayBounds {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Resolve startup logical overlay bounds from persisted prefs and connected monitors.
+/// If the saved center falls on any connected monitor, clamps within that monitor's work area;
+/// otherwise clamps safely onto the active/primary `fallback_area`.
+pub fn resolve_overlay_logical_bounds(
+    saved: Option<OverlayBounds>,
+    available_work_areas: &[(i32, i32, u32, u32, f64)],
+    fallback_area: (i32, i32, u32, u32, f64),
+) -> OverlayBounds {
+    if let Some(bounds) = saved {
+        if bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.width.is_finite()
+            && bounds.height.is_finite()
+            && bounds.width > 0.0
+            && bounds.height > 0.0
+        {
+            let cx = bounds.x + bounds.width * 0.5;
+            let cy = bounds.y + bounds.height * 0.5;
+            let matched = available_work_areas
+                .iter()
+                .copied()
+                .find(|&(px, py, pw, ph, sf)| {
+                    let scale = if sf.is_finite() && sf > 0.25 { sf } else { 1.0 };
+                    let lx = px as f64 / scale;
+                    let ly = py as f64 / scale;
+                    let lw = (pw as f64 / scale).max(400.0);
+                    let lh = (ph as f64 / scale).max(400.0);
+                    cx >= lx && cx <= lx + lw && cy >= ly && cy <= ly + lh
+                });
+            let (px, py, pw, ph, sf) = matched.unwrap_or(fallback_area);
+            return clamp_overlay_bounds_to_work_area(bounds, px, py, pw, ph, sf);
+        }
+    }
+    let (px, py, pw, ph, sf) = fallback_area;
+    let (x, y, width, height) = compute_overlay_logical_bounds(px, py, pw, ph, sf);
+    OverlayBounds {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn capture_overlay_logical_bounds(win: &WebviewWindow) -> Option<OverlayBounds> {
+    if win.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let pos = win.outer_position().ok()?;
+    let size = win.inner_size().ok()?;
+    // Ignore Win32 minimized/offscreen sentinel coordinates (-32000, -32000) or collapsed sizes
+    if pos.x <= -16000 || pos.y <= -16000 || size.width < 120 || size.height < 120 {
+        return None;
+    }
+    let raw_scale = win.scale_factor().unwrap_or(1.0);
+    let scale = if raw_scale.is_finite() && raw_scale > 0.25 {
+        raw_scale
+    } else {
+        1.0
+    };
+    Some(OverlayBounds {
+        x: (pos.x as f64 / scale).round(),
+        y: (pos.y as f64 / scale).round(),
+        width: (size.width as f64 / scale).round(),
+        height: (size.height as f64 / scale).round(),
+    })
+}
+
+fn persist_overlay_bounds_now(app: &AppHandle, state: &AppState) {
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        if let Some(bounds) = capture_overlay_logical_bounds(&overlay) {
+            let mut store = state.desktop_prefs.write();
+            if store.prefs.overlay_bounds != Some(bounds) {
+                store.prefs.overlay_bounds = Some(bounds);
+                let _ = store.save();
+            }
+        }
+    }
+}
+
+fn schedule_overlay_bounds_save(win: &WebviewWindow, state: &AppState) {
+    let Some(bounds) = capture_overlay_logical_bounds(win) else {
+        return;
+    };
+    {
+        let mut store = state.desktop_prefs.write();
+        if store.prefs.overlay_bounds == Some(bounds) {
+            return;
+        }
+        store.prefs.overlay_bounds = Some(bounds);
+    }
+    let seq = state
+        .overlay_bounds_save_seq
+        .fetch_add(1, Ordering::AcqRel)
+        + 1;
+    let seq_ref = state.overlay_bounds_save_seq.clone();
+    let prefs_ref = state.desktop_prefs.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        if seq_ref.load(Ordering::Acquire) == seq {
+            let _ = prefs_ref.read().save();
+        }
+    });
+}
+
+fn shutdown_background_resources(app: &AppHandle, state: &AppState) {
+    state.is_shutting_down.store(true, Ordering::Release);
+    persist_overlay_bounds_now(app, state);
+    if let Some(h) = state.meter_handle.lock().take() {
+        h.stop();
+    }
+    let _ = state.realtime.end_session();
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.close();
+    }
+}
+
 fn ensure_overlay_window(app: &AppHandle, state: &AppState) -> Result<WebviewWindow, String> {
     if let Some(existing) = app.get_webview_window("overlay") {
         let hwnd = window_hwnd(&existing);
@@ -407,13 +589,29 @@ fn ensure_overlay_window(app: &AppHandle, state: &AppState) -> Result<WebviewWin
         return Ok(existing);
     }
 
+    let available_areas: Vec<(i32, i32, u32, u32, f64)> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let wa = m.work_area();
+            (
+                wa.position.x,
+                wa.position.y,
+                wa.size.width,
+                wa.size.height,
+                m.scale_factor(),
+            )
+        })
+        .collect();
+
     let monitor = app
         .get_webview_window("main")
         .and_then(|w| w.current_monitor().ok().flatten())
         .or_else(|| app.primary_monitor().ok().flatten());
-    let (ov_x, ov_y, ov_w, ov_h) = if let Some(mon) = monitor {
+    let fallback_area = if let Some(mon) = monitor {
         let wa = mon.work_area();
-        compute_overlay_logical_bounds(
+        (
             wa.position.x,
             wa.position.y,
             wa.size.width,
@@ -422,13 +620,15 @@ fn ensure_overlay_window(app: &AppHandle, state: &AppState) -> Result<WebviewWin
         )
     } else {
         let (wx, wy, ww, wh) = get_primary_work_area();
-        compute_overlay_logical_bounds(wx, wy, ww.max(1) as u32, wh.max(1) as u32, 1.0)
+        (wx, wy, ww.max(1) as u32, wh.max(1) as u32, 1.0)
     };
+    let saved_bounds = state.desktop_prefs.read().prefs.overlay_bounds;
+    let ov = resolve_overlay_logical_bounds(saved_bounds, &available_areas, fallback_area);
 
     let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html#/overlay".into()))
         .title("Cheat Bluff Live")
-        .inner_size(ov_w, ov_h)
-        .position(ov_x, ov_y)
+        .inner_size(ov.width, ov.height)
+        .position(ov.x, ov.y)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -480,6 +680,7 @@ fn start_realtime_interview(
 
 #[tauri::command]
 fn end_realtime_interview(app: AppHandle, state: State<'_, AppState>) -> Result<SessionSnapshot, String> {
+    persist_overlay_bounds_now(&app, &state);
     let snap = state.realtime.end_session().map_err(|e| e.to_string())?;
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.close();
@@ -548,8 +749,7 @@ fn get_overlay_passive(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 fn quit_application(app: AppHandle, state: State<'_, AppState>) {
-    let _ = state.realtime.end_session();
-    stop_audio_meter(state);
+    shutdown_background_resources(&app, &state);
     app.exit(0);
 }
 
@@ -684,7 +884,7 @@ async fn workspace_chat_send(
         .read()
         .resolve_credentials()
         .map_err(|e| e.to_string())?;
-    let (profile_ctx, resume, jd, prev_msgs) = {
+    let (profile_id, profile_ctx, resume, jd, prev_msgs) = {
         let st = state.store.read();
         let pid = st
             .state
@@ -714,10 +914,15 @@ async fn workspace_chat_send(
                     .collect()
             })
             .unwrap_or_default();
-        (p_ctx, r, j, hist)
+        (pid, p_ctx, r, j, hist)
     };
 
-    let hits = state.knowledge.read().search_fast(&prompt, None, 5);
+    let hits = {
+        let st = state.store.read();
+        let idx = state.knowledge.read();
+        let allowed = resolve_allowed_document_ids(&st, &idx, profile_id.as_deref());
+        idx.search_fast(&prompt, allowed.as_ref(), 5)
+    };
     let ev_block = hits
         .iter()
         .map(|h| {
@@ -1530,7 +1735,7 @@ fn register_global_shortcuts(app: &AppHandle) {
                 };
                 match action_name {
                     "panic-quit" => {
-                        let _ = state.realtime.end_session();
+                        shutdown_background_resources(app_handle, &state);
                         app_handle.exit(0);
                     }
                     "toggle-interaction" => {
@@ -1663,6 +1868,8 @@ pub fn run() {
                 overlay_passive: Arc::new(Mutex::new(false)),
                 own_hwnds,
                 meter_handle: Arc::new(Mutex::new(None)),
+                overlay_bounds_save_seq: Arc::new(AtomicU64::new(0)),
+                is_shutting_down: Arc::new(AtomicBool::new(false)),
             };
 
             let _ = enforce_window_stealth(&handle, &app_state);
@@ -1695,6 +1902,9 @@ pub fn run() {
                                 let _ = apply_capture_stealth(hwnd, true);
                                 let passive = *state.overlay_passive.lock();
                                 apply_overlay_ex_styles(hwnd, passive, !passive);
+                                if matches!(event, tauri::WindowEvent::Resized(_)) {
+                                    schedule_overlay_bounds_save(&wv, &state);
+                                }
                             } else {
                                 let enabled = state
                                     .desktop_prefs
@@ -1708,12 +1918,36 @@ pub fn run() {
                         }
                     }
                 }
-                tauri::WindowEvent::Destroyed if label == "overlay" => {
+                tauri::WindowEvent::Moved(_) if label == "overlay" => {
                     if let Some(state) = window.try_state::<AppState>() {
-                        let _ = state.realtime.end_session();
+                        if let Some(wv) = window.app_handle().get_webview_window("overlay") {
+                            schedule_overlay_bounds_save(&wv, &state);
+                        }
                     }
-                    if let Some(main_win) = window.app_handle().get_webview_window("main") {
-                        let _ = main_win.show();
+                }
+                tauri::WindowEvent::CloseRequested { .. } if label == "overlay" => {
+                    if let Some(state) = window.try_state::<AppState>() {
+                        persist_overlay_bounds_now(window.app_handle(), &state);
+                    }
+                }
+                tauri::WindowEvent::Destroyed if label == "overlay" => {
+                    let shutting_down = if let Some(state) = window.try_state::<AppState>() {
+                        let _ = state.realtime.end_session();
+                        state.is_shutting_down.load(Ordering::Acquire)
+                    } else {
+                        false
+                    };
+                    if !shutting_down {
+                        if let Some(main_win) = window.app_handle().get_webview_window("main") {
+                            let _ = main_win.show();
+                        }
+                    }
+                }
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                    if label == "main" =>
+                {
+                    if let Some(state) = window.try_state::<AppState>() {
+                        shutdown_background_resources(window.app_handle(), &state);
                     }
                 }
                 _ => {}
@@ -1917,6 +2151,53 @@ mod integration_tests {
         let (x2, y2, w2, h2) = compute_overlay_logical_bounds(0, 0, 3840, 2080, 2.0);
         assert!(x2 >= 0.0 && x2 + w2 <= 1920.0);
         assert!(y2 >= 0.0 && y2 + h2 <= 1040.0);
+    }
+
+    #[test]
+    fn overlay_bounds_persist_restore_and_clamp_safely_across_hidpi_monitors() {
+        let dir = tempdir().unwrap();
+        let prefs_path = dir.path().join("cheater-desktop-v1.json");
+        fs::write(
+            &prefs_path,
+            r#"{ "theme": "dark", "windowState": { "isMaximized": false } }"#,
+        )
+        .unwrap();
+
+        let mut store = DesktopPrefsStore::load(prefs_path.clone());
+        let saved = OverlayBounds {
+            x: 240.0,
+            y: 120.0,
+            width: 560.0,
+            height: 640.0,
+        };
+        store.prefs.overlay_bounds = Some(saved);
+        store.save().unwrap();
+
+        // Reload and verify Electron keys preserved alongside persisted overlayBounds
+        let reloaded = DesktopPrefsStore::load(prefs_path.clone());
+        assert_eq!(reloaded.prefs.overlay_bounds, Some(saved));
+        let raw_json: Value = serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
+        assert_eq!(raw_json["windowState"]["isMaximized"], false);
+        assert_eq!(raw_json["overlayBounds"]["x"], 240.0);
+
+        // Restoring on 150% HiDPI laptop (2560x1528 physical = 1706.7 x 1018.7 logical) preserves exact bounds
+        let primary = (0, 0, 2560, 1528, 1.5);
+        let restored = resolve_overlay_logical_bounds(reloaded.prefs.overlay_bounds, &[primary], primary);
+        assert_eq!(restored, saved);
+
+        // Restoring saved bounds from an unplugged external monitor (x = 3200) clamps strictly inside primary monitor
+        let offscreen = OverlayBounds {
+            x: 3200.0,
+            y: -400.0,
+            width: 2400.0,
+            height: 1500.0,
+        };
+        let clamped = resolve_overlay_logical_bounds(Some(offscreen), &[primary], primary);
+        let lw = 2560.0 / 1.5;
+        let lh = 1528.0 / 1.5;
+        assert!(clamped.x >= 0.0 && clamped.x + clamped.width <= lw);
+        assert!(clamped.y >= 0.0 && clamped.y + clamped.height <= lh);
+        assert!(clamped.width >= 340.0 && clamped.height >= 320.0);
     }
 
     #[test]

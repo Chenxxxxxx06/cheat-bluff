@@ -145,6 +145,8 @@ pub struct CuratedAnswerHit {
     pub follow_ups: Vec<String>,
     pub kind: String,
     pub contribution_status: Option<String>,
+    #[serde(default)]
+    pub direct_answer: Option<bool>,
 }
 
 struct PreparedLexicalChunk {
@@ -488,6 +490,7 @@ impl KnowledgeIndex {
                 .get("contributionStatus")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+            direct_answer: ca.get("directAnswer").and_then(|v| v.as_bool()),
         });
 
         Some(SearchHit {
@@ -504,6 +507,7 @@ impl KnowledgeIndex {
     }
 
     /// Index a plain-text document (or personal card) into the local index and persist atomically.
+    #[allow(clippy::too_many_arguments)]
     pub fn index_text_document(
         &mut self,
         doc_id: String,
@@ -532,6 +536,7 @@ impl KnowledgeIndex {
 
     /// Stage a document into memory without rebuilding the lexical cache or writing to disk yet.
     /// Call `commit_staged()` once after batching multiple documents/cards!
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_text_document(
         &mut self,
         doc_id: String,
@@ -656,6 +661,113 @@ impl KnowledgeIndex {
     pub fn upsert_personal_card(&mut self, card: &PersonalCard) -> Result<()> {
         self.stage_personal_card(card)?;
         self.commit_staged()
+    }
+}
+
+/// Resolve the set of indexed document IDs allowed for a live interview or workspace session.
+/// Allows documents belonging to `active_profile_id`, `shared_bagu_profile_id`, and general/workspace
+/// knowledge bases while excluding unrelated personal profiles (as well as stale cards and deleted sources).
+/// Returns `None` when every indexed document is allowed (zero filtering overhead).
+pub fn resolve_allowed_document_ids(
+    store: &ReplicaDataStore,
+    index: &KnowledgeIndex,
+    active_profile_id: Option<&str>,
+) -> Option<HashSet<String>> {
+    if index.state.documents.is_empty() {
+        return None;
+    }
+
+    let mut allowed_profiles: HashSet<&str> = HashSet::new();
+    if let Some(pid) = active_profile_id.filter(|s| !s.trim().is_empty()) {
+        allowed_profiles.insert(pid);
+    }
+    let shared_bagu = store.shared_bagu_profile_id();
+    if let Some(ref bagu_id) = shared_bagu {
+        allowed_profiles.insert(bagu_id.as_str());
+    }
+    if allowed_profiles.is_empty() {
+        return None;
+    }
+
+    let mut kb_to_profile: HashMap<String, &str> = HashMap::new();
+    for p in &store.state.personal_library.profiles {
+        kb_to_profile.insert(format!("personal-profile-{}", p.id), p.id.as_str());
+        if let Some(kb_id) = p
+            .extra
+            .get("knowledgeBaseId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            kb_to_profile.insert(kb_id.to_string(), p.id.as_str());
+        }
+    }
+    for kb in &store.state.knowledge_bases {
+        if let (Some(kb_id), Some(pid)) = (
+            kb.get("id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()),
+            kb.get("personalProfileId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            kb_to_profile.insert(kb_id.to_string(), pid);
+        }
+    }
+
+    let mut card_to_profile: HashMap<String, (&str, bool)> = HashMap::new();
+    for card in &store.state.personal_library.cards {
+        let usable = matches!(card.status.as_str(), "ready" | "confirmed");
+        card_to_profile.insert(format!("personal-{}", card.id), (card.profile_id.as_str(), usable));
+    }
+
+    let mut source_to_profile: HashMap<String, (&str, bool)> = HashMap::new();
+    for src in &store.state.personal_library.sources {
+        let active = src.deleted_at.is_none();
+        source_to_profile.insert(format!("source-{}", src.id), (src.profile_id.as_str(), active));
+    }
+
+    let mut allowed = HashSet::with_capacity(index.state.documents.len());
+    for (doc_id, doc) in &index.state.documents {
+        if let Some(&(pid, usable)) = card_to_profile.get(doc_id) {
+            if usable && allowed_profiles.contains(pid) {
+                allowed.insert(doc_id.clone());
+            }
+            continue;
+        }
+        if let Some(&(pid, active)) = source_to_profile.get(doc_id) {
+            if active && allowed_profiles.contains(pid) {
+                allowed.insert(doc_id.clone());
+            }
+            continue;
+        }
+
+        let owner_profile = doc
+            .metadata
+            .get("profileId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                doc.knowledge_base_id.as_deref().and_then(|kb| {
+                    kb.strip_prefix("personal-profile-")
+                        .or_else(|| kb_to_profile.get(kb).copied())
+                })
+            });
+
+        match owner_profile {
+            Some(pid) => {
+                if allowed_profiles.contains(pid) {
+                    allowed.insert(doc_id.clone());
+                }
+            }
+            None => {
+                // General or workspace knowledge base document: always allowed
+                allowed.insert(doc_id.clone());
+            }
+        }
+    }
+
+    if allowed.len() == index.state.documents.len() {
+        None
+    } else {
+        Some(allowed)
     }
 }
 
@@ -819,7 +931,8 @@ pub fn import_curated_package(
             .filter(|a| !a.is_empty())
             .ok_or_else(|| anyhow!("卡片 {} 缺少 evidence", title))?;
 
-        let mut primary_ev: Option<(String, String, String, Option<u32>, Option<u32>)> = None;
+        type PrimaryEvidence = (String, String, String, Option<u32>, Option<u32>);
+        let mut primary_ev: Option<PrimaryEvidence> = None;
         for ev in ev_arr {
             let skey = ev
                 .get("sourceKey")
@@ -1052,8 +1165,8 @@ pub fn unpack_unit_vec_i16(val: &Value) -> Option<Vec<f32>> {
         return None;
     }
     let mut out = Vec::with_capacity(len);
-    for pair in bytes.chunks_exact(2) {
-        let v = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32767.0;
+    for pair in bytes.as_chunks::<2>().0 {
+        let v = i16::from_le_bytes(*pair) as f32 / 32767.0;
         out.push(v);
     }
     Some(out)
@@ -1148,5 +1261,115 @@ mod tests {
 
         let hybrid = idx.search_hybrid("TCP 握手原理", Some(&[0.0, 1.0, 0.0, 0.0]), None, 5);
         assert_eq!(hybrid[0].document_id, "doc-tcp");
+    }
+
+    #[test]
+    fn resolve_allowed_document_ids_isolates_unrelated_profiles_while_keeping_bagu_and_general_kbs() {
+        let dir = tempdir().unwrap();
+        let crypt = OsCryptStore::initialize(dir.path()).unwrap();
+        let replica_dir = dir.path().join("replica-service");
+        let cipher = LocalDataCipher::initialize(replica_dir.join("key.json"), &crypt).unwrap();
+        let mut store = ReplicaDataStore::initialize(replica_dir.clone(), cipher.clone()).unwrap();
+        let mut idx = KnowledgeIndex::initialize(replica_dir.join("idx.json"), cipher).unwrap();
+
+        let p_active = "profile-active".to_string();
+        let p_other = "profile-other".to_string();
+        let p_bagu = "profile-bagu".to_string();
+
+        let mut other_extra = Map::new();
+        other_extra.insert(
+            "knowledgeBaseId".to_string(),
+            Value::String("legacy-kb-other".to_string()),
+        );
+        store.state.personal_library.profiles.push(crate::store::PersonalProfile {
+            id: p_active.clone(),
+            name: "主档案".to_string(),
+            ..Default::default()
+        });
+        store.state.personal_library.profiles.push(crate::store::PersonalProfile {
+            id: p_other.clone(),
+            name: "其他候选人档案".to_string(),
+            extra: other_extra,
+            ..Default::default()
+        });
+        store.state.personal_library.profiles.push(crate::store::PersonalProfile {
+            id: p_bagu.clone(),
+            name: "通用八股库".to_string(),
+            role: Some("shared_bagu".to_string()),
+            ..Default::default()
+        });
+
+        let active_card = PersonalCard {
+            id: "c-active".to_string(),
+            profile_id: p_active.clone(),
+            title: "我的分布式限流改造".to_string(),
+            question: "你在项目里怎么实现分布式限流？".to_string(),
+            summary: "令牌桶配合 Redis Lua 脚本实现原子限流。".to_string(),
+            status: "ready".to_string(),
+            ..Default::default()
+        };
+        let other_card = PersonalCard {
+            id: "c-other".to_string(),
+            profile_id: p_other.clone(),
+            title: "别人的分布式限流改造".to_string(),
+            question: "你在项目里怎么实现分布式限流？".to_string(),
+            summary: "来自其他无关档案的限流实现。".to_string(),
+            status: "ready".to_string(),
+            ..Default::default()
+        };
+        let bagu_card = PersonalCard {
+            id: "c-bagu".to_string(),
+            profile_id: p_bagu.clone(),
+            title: "Redis 限流通用八股".to_string(),
+            question: "Redis 滑动窗口限流怎么做？".to_string(),
+            summary: "用 ZSET 存时间戳并按窗口裁剪实现滑动窗口限流。".to_string(),
+            status: "ready".to_string(),
+            ..Default::default()
+        };
+        store.state.personal_library.cards.extend([
+            active_card.clone(),
+            other_card.clone(),
+            bagu_card.clone(),
+        ]);
+
+        idx.stage_personal_card(&active_card).unwrap();
+        idx.stage_personal_card(&other_card).unwrap();
+        idx.stage_personal_card(&bagu_card).unwrap();
+        // Legacy Electron KB document tied to unrelated profile via knowledgeBaseId
+        idx.stage_text_document(
+            "legacy-doc-other".to_string(),
+            Some("legacy-kb-other".to_string()),
+            "other-notes.md".to_string(),
+            "其他档案的旧版分布式限流笔记内容。",
+            "text",
+            Value::Null,
+            None,
+            None,
+        )
+        .unwrap();
+        // General / workspace knowledge base document (no profile owner)
+        idx.stage_text_document(
+            "general-doc-1".to_string(),
+            Some("general-kb-1".to_string()),
+            "系统设计手册.md".to_string(),
+            "通用系统设计里的限流熔断降级最佳实践。",
+            "text",
+            Value::Null,
+            None,
+            None,
+        )
+        .unwrap();
+        idx.commit_staged().unwrap();
+
+        let allowed = resolve_allowed_document_ids(&store, &idx, Some(&p_active)).unwrap();
+        assert!(allowed.contains("personal-c-active"));
+        assert!(allowed.contains("personal-c-bagu"));
+        assert!(allowed.contains("general-doc-1"));
+        assert!(!allowed.contains("personal-c-other"));
+        assert!(!allowed.contains("legacy-doc-other"));
+
+        let hits = idx.search_fast("分布式限流", Some(&allowed), 10);
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|h| h.document_id != "personal-c-other" && h.document_id != "legacy-doc-other"));
     }
 }

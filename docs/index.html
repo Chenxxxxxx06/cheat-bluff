@@ -1093,7 +1093,7 @@
               </svg>
             </div>
             <h3 data-i18n="f5_t">原生 WinRT OCR 离线预读</h3>
-            <p data-i18n="f5_d">安装包内置离线 OCR 运行时与模型，后台帧差分静默识别屏幕题面与扫描件，无需上传敏感截图到第三方视觉服务。</p>
+            <p data-i18n="f5_d">直接调用系统内置 Windows WinRT OCR（0 MB 附带体积），后台帧差分静默识别屏幕题面与扫描件，无需上传敏感截图到第三方视觉服务。</p>
           </div>
           <div class="bento-card">
             <div class="bento-icon" aria-hidden="true">
@@ -1121,7 +1121,7 @@
           <div class="step">
             <div class="step-num">01</div>
             <h3 data-i18n="s1_t">下载并安装</h3>
-            <p data-i18n="s1_d">获取下方 Windows x64 安装包（已内置音频组件与本地离线 OCR 运行时），双击完成安装。</p>
+            <p data-i18n="s1_d">获取下方 Windows x64 安装包（5.05 MB 原生单文件运行体，直接复用系统 WebView2 与 WinRT OCR），双击完成安装。</p>
           </div>
           <div class="step">
             <div class="step-num">02</div>
@@ -1139,7 +1139,7 @@
           <div class="dl-top">
             <div>
               <h3>Cheat-Bluff-Setup-1.0.0-x64.exe</h3>
-              <div class="dl-meta" data-i18n="dl_meta">Windows 10 / 11 x64 · 5.04 MB · 原生 Rust + Tauri v2 · 0 MB 系统 WinRT OCR · 32/32 Rust 测试通过</div>
+              <div class="dl-meta" data-i18n="dl_meta">Windows 10 / 11 x64 · 5.05 MB · 原生 Rust + Tauri v2 · 0 MB 系统 WinRT OCR · 39/39 Rust 测试通过</div>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:10px;">
               <a class="btn-primary" href="https://github.com/Chenxxxxxx06/cheat-bluff/releases/download/v1.0.0/Cheat-Bluff-Setup-1.0.0-x64.exe" data-i18n="dl_exe">立即下载安装包</a>
@@ -1147,7 +1147,7 @@
             </div>
           </div>
           <div class="sha-box">
-            <code id="shaValue">54ef9e57ed6ad11e2c4907e45ff48c79037ec1b767bdef2bf6142d2f54511cb1</code>
+            <code id="shaValue">4103c89efe758003bb5a448e7e585167e41e210b339e8d91654545d70148a3de</code>
             <button type="button" class="copy-btn" id="copyShaBtn" data-i18n="copy_sha">复制 SHA-256</button>
           </div>
           <p class="dl-note" data-i18n="dl_note">提示：安装包暂未进行受信任代码签名，Windows 首次运行可能提示“未知发布者”。请仅从本仓库 Releases 下载并核对上述 SHA-256 校验值。</p>
@@ -1218,19 +1218,19 @@
           f4_t: "双引擎本地知识库",
           f4_d: "BM25 与多向量混合检索，支持导入 PDF、DOCX、代码目录与笔记；卡片保留原文行号依据，严格区分本人负责模块与参考资料。",
           f5_t: "原生 WinRT OCR 离线预读",
-          f5_d: "安装包内置离线 OCR 运行时与模型，后台帧差分静默识别屏幕题面与扫描件，无需上传敏感截图到第三方视觉服务。",
+          f5_d: "直接调用系统内置 Windows WinRT OCR（0 MB 附带体积），后台帧差分静默识别屏幕题面与扫描件，无需上传敏感截图到第三方视觉服务。",
           f6_t: "空白启动与原子存储",
           f6_d: "出厂不含任何作者资料、账号或密钥，独立保存于 %APPDATA%/CheatBluff/；设置、预算与索引采用 writeFileAtomic 原子写入与 DPAPI 加密。",
           dl_eyebrow: "Get Started",
           dl_title: "三步开始使用 v1.0.0",
           dl_sub: "无需配置 Node.js 或 Python 环境，下载安装后即可用自己的资料与模型开始练习。",
           s1_t: "下载并安装",
-          s1_d: "获取下方 Windows x64 安装包（已内置音频组件与本地离线 OCR 运行时），双击完成安装。",
+          s1_d: "获取下方 Windows x64 安装包（5.05 MB 原生单文件运行体，直接复用系统 WebView2 与 WinRT OCR），双击完成安装。",
           s2_t: "导入自己的资料",
           s2_d: "打开「个人资料与知识库」，导入简历、项目笔记、论文或代码，核对卡片后投入练习。",
           s3_t: "配置模型并开始",
           s3_d: "在「AI 与本地数据」填写自己的 API 服务与密钥，可为速答档指定轻量低延迟模型。",
-          dl_meta: "Windows 10 / 11 x64 · 5.04 MB · 原生 Rust + Tauri v2 · 0 MB 系统 WinRT OCR · 32/32 Rust 测试通过",
+          dl_meta: "Windows 10 / 11 x64 · 5.05 MB · 原生 Rust + Tauri v2 · 0 MB 系统 WinRT OCR · 39/39 Rust 测试通过",
           dl_exe: "立即下载安装包",
           dl_sum: "SHA256SUMS.txt",
           copy_sha: "复制 SHA-256",
@@ -1289,19 +1289,19 @@
           f4_t: "Dual-Engine Hybrid Knowledge",
           f4_d: "BM25 + multi-vector retrieval for PDF, DOCX, code folders, and notes. Keeps line-level evidence and separates personal work from reference material.",
           f5_t: "Native WinRT OCR Pre-Reading",
-          f5_d: "Bundled offline OCR runtime and models silently read screen coding prompts and scanned PDFs locally without uploading screenshots.",
+          f5_d: "Uses Windows built-in WinRT OCR (0 MB bundled) to silently read screen coding prompts and scanned PDFs locally without uploading screenshots.",
           f6_t: "Empty Start & Atomic Storage",
           f6_d: "Zero bundled user data or secrets. Stored under %APPDATA%/CheatBluff/ with DPAPI encryption and Windows-safe writeFileAtomic persistence.",
           dl_eyebrow: "Get Started",
           dl_title: "Up and running in three steps",
           dl_sub: "No Node.js or Python installation required. Bring your own materials and model key.",
           s1_t: "Download & Install",
-          s1_d: "Grab the Windows x64 installer below (audio sidecar and offline OCR included) and run setup.",
+          s1_d: "Grab the 5.05 MB Windows x64 installer below (native Rust WASAPI + system WebView2 & WinRT OCR) and run setup.",
           s2_t: "Import Your Materials",
           s2_d: "Open Personal Library, import your resume, notes, papers or code, and verify generated cards.",
           s3_t: "Connect Your Model",
           s3_d: "Configure your own API endpoint and key in AI & Local Data, optionally assigning a fast model for quick mode.",
-          dl_meta: "Windows 10 / 11 x64 · 5.04 MB · Native Rust + Tauri v2 · 0 MB Windows WinRT OCR · 32/32 Rust tests passed",
+          dl_meta: "Windows 10 / 11 x64 · 5.05 MB · Native Rust + Tauri v2 · 0 MB Windows WinRT OCR · 39/39 Rust tests passed",
           dl_exe: "Download Installer",
           dl_sum: "SHA256SUMS.txt",
           copy_sha: "Copy SHA-256",

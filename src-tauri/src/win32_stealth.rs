@@ -318,7 +318,7 @@ pub fn encode_frame_for_vision(frame: &CapturedFrame, max_edge: u32) -> anyhow::
     use std::io::Cursor;
 
     let mut rgba = Vec::with_capacity(frame.bgra.len());
-    for px in frame.bgra.chunks_exact(4) {
+    for px in frame.bgra.as_chunks::<4>().0 {
         rgba.push(px[2]); // R
         rgba.push(px[1]); // G
         rgba.push(px[0]); // B

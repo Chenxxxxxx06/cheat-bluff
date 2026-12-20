@@ -53,3 +53,16 @@ test("no bare Alt+1/2/3 or Alt+D global shortcut hijacking in Rust backend", asy
     "bare Modifiers::ALT global shortcuts hijack browser/explorer keys",
   );
 });
+
+test("OverlayView sends full structured follow-up question and surfaces transcript trigger errors", async () => {
+  const overlayTsx = await readFile("src/pages/OverlayView.tsx", "utf8");
+  assert.ok(
+    overlayTsx.includes("parseFollowUpChips") && overlayTsx.includes("text: fq.question"),
+    "OverlayView must send untruncated fq.question when clicking a follow-up chip",
+  );
+  assert.equal(
+    overlayTsx.includes("triggerAnswer({ text: t.text, useLatestTranscript: false }).catch(() => {})"),
+    false,
+    "OverlayView transcript answer button must not swallow errors silently",
+  );
+});

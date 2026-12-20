@@ -182,7 +182,7 @@ pub fn classify_speaker_activity(
         && ((tracker.last_bleed_at > 0
             && since_bleed <= 320
             && mic_rms <= (tracker.recent_system_rms * 0.78).max(0.036))
-            || mic_rms < (tracker.recent_system_rms * 0.65).max(0.022).min(0.032));
+            || mic_rms < (tracker.recent_system_rms * 0.65).clamp(0.022, 0.032));
 
     let bleed_suppressed = mic_above_floor
         && ((sys_active && ((corr >= 0.48 && mic_to_sys < 1.55) || (mic_to_sys < 1.08 && mic_rms < 0.052)))
