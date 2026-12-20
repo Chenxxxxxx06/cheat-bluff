@@ -550,7 +550,10 @@ fn compatible_hosts(prev: &str, next: &str) -> bool {
     is_aliyun(&ha) && is_aliyun(&hb)
 }
 
-/// Logical overlay window position and dimensions persisted across live sessions.
+/// Overlay window position and dimensions persisted across live sessions.
+/// Stores logical bounds (`x`, `y`, `width`, `height`) plus optional Win32 physical
+/// virtual-desktop origin (`physicalX`, `physicalY`, `scaleFactor`) for exact 0-pixel
+/// restoration across mixed-DPI multi-monitor setups.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayBounds {
@@ -558,6 +561,12 @@ pub struct OverlayBounds {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_factor: Option<f64>,
 }
 
 /// Desktop preferences persisted to `cheater-desktop-v1.json` (preserving all existing keys).

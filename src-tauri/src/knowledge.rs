@@ -130,6 +130,10 @@ pub struct SearchHit {
     pub source_type: String,
     pub score: f64,
     pub semantic_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_semantic_score: Option<f64>,
+    #[serde(default)]
+    pub follow_up_only_match: bool,
     pub curated_answer: Option<CuratedAnswerHit>,
 }
 
@@ -142,8 +146,12 @@ pub struct CuratedAnswerHit {
     pub question: String,
     pub summary: String,
     pub spoken_answers: Option<SpokenAnswers>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     pub follow_ups: Vec<String>,
     pub kind: String,
+    #[serde(default)]
+    pub status: String,
     pub contribution_status: Option<String>,
     #[serde(default)]
     pub direct_answer: Option<bool>,
@@ -157,6 +165,40 @@ struct PreparedLexicalChunk {
     title_tokens: HashSet<String>,
     anchor_sets: Vec<HashSet<String>>,
     is_curated: bool,
+    is_non_answer_personal: bool,
+}
+
+/// Locate the true curated answer chunk index inside a multi-chunk `personal-card` document.
+/// In v0.8 indices, chunks[0] is typically an attribution header while chunks[1] or chunks[2]
+/// carries the spoken answer, `embedding`, and multi-vector `anchorEmbeddings`.
+pub fn find_curated_answer_chunk_idx(doc: &IndexedDocument) -> Option<usize> {
+    let curated = doc.metadata.get("curatedAnswer")?;
+    if doc.chunks.is_empty() {
+        return None;
+    }
+    if let Some(idx) = doc
+        .chunks
+        .iter()
+        .position(|c| c.anchor_embeddings.as_ref().is_some_and(|a| !a.is_empty()))
+    {
+        return Some(idx);
+    }
+    if let Some(idx) = doc.chunks.iter().position(|c| c.unpacked_embedding.is_some()) {
+        return Some(idx);
+    }
+    if let Some(ans) = curated
+        .get("answer")
+        .or_else(|| curated.get("summary"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 12)
+    {
+        let probe: String = ans.chars().take(60).collect();
+        if let Some(idx) = doc.chunks.iter().position(|c| c.content.contains(&probe)) {
+            return Some(idx);
+        }
+    }
+    Some(0)
 }
 
 pub struct KnowledgeIndex {
@@ -216,8 +258,11 @@ impl KnowledgeIndex {
 
         for (doc_id, doc) in &self.state.documents {
             let curated = doc.metadata.get("curatedAnswer");
+            let answer_chunk_idx = find_curated_answer_chunk_idx(doc);
             for (ci, chunk) in doc.chunks.iter().enumerate() {
-                let is_curated = curated.is_some() && ci == 0;
+                let is_curated = answer_chunk_idx == Some(ci);
+                let is_non_answer_personal =
+                    curated.is_some() && doc.source_type == "personal-card" && !is_curated;
                 let mut combined = format!("{} {}", chunk.title, chunk.content);
                 let mut anchor_sets = Vec::new();
                 if is_curated {
@@ -254,7 +299,14 @@ impl KnowledgeIndex {
                 for unique_tok in freqs.keys() {
                     *self.doc_freqs.entry(unique_tok.clone()).or_insert(0) += 1;
                 }
-                let title_tokens: HashSet<String> = tokenize_query(&chunk.title).into_iter().collect();
+                let mut title_text = chunk.title.clone();
+                if is_curated {
+                    if let Some(t) = curated.and_then(|ca| ca.get("title")).and_then(|v| v.as_str()) {
+                        title_text.push(' ');
+                        title_text.push_str(t);
+                    }
+                }
+                let title_tokens: HashSet<String> = tokenize_query(&title_text).into_iter().collect();
                 total_len += tokens.len();
                 self.lexical_docs.push(PreparedLexicalChunk {
                     doc_id: doc_id.clone(),
@@ -264,6 +316,7 @@ impl KnowledgeIndex {
                     title_tokens,
                     anchor_sets,
                     is_curated,
+                    is_non_answer_personal,
                 });
             }
         }
@@ -338,19 +391,39 @@ impl KnowledgeIndex {
             }
             if ldoc.is_curated {
                 mult *= 1.12;
+            } else if ldoc.is_non_answer_personal {
+                mult *= 0.62;
             }
             scored.push((score * mult, ldoc));
         }
 
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scored
-            .into_iter()
-            .take(limit)
-            .filter_map(|(score, ldoc)| self.build_hit(&ldoc.doc_id, ldoc.chunk_idx, score, None))
-            .collect()
+        let mut out = Vec::with_capacity(limit);
+        let mut per_doc: HashMap<&str, usize> = HashMap::new();
+        for (score, ldoc) in scored {
+            if out.len() >= limit {
+                break;
+            }
+            let max_per_doc = if ldoc.is_curated || ldoc.is_non_answer_personal {
+                1
+            } else {
+                2
+            };
+            let entry = per_doc.entry(ldoc.doc_id.as_str()).or_insert(0);
+            if *entry >= max_per_doc {
+                continue;
+            }
+            if let Some(hit) = self.build_hit(&ldoc.doc_id, ldoc.chunk_idx, score, None, None, false) {
+                *entry += 1;
+                out.push(hit);
+            }
+        }
+        out
     }
 
     /// Hybrid BM25 + Dense Cosine RRF search using a precomputed unit-normalized query embedding.
+    /// Separates direct primary/alias anchor similarity from `followup` anchor similarity so
+    /// follow-up questions retrieve parent cards as context without falsely triggering direct hits.
     pub fn search_hybrid(
         &self,
         query: &str,
@@ -366,7 +439,8 @@ impl KnowledgeIndex {
             return lexical.into_iter().take(limit).collect();
         }
 
-        let mut sem_scored: Vec<(f64, String, usize)> = Vec::new();
+        // (rank_sem, direct_sem, follow_up_only, doc_id, chunk_idx)
+        let mut sem_scored: Vec<(f64, f64, bool, String, usize)> = Vec::new();
         for (doc_id, doc) in &self.state.documents {
             if let Some(allow) = allowed_doc_ids {
                 if !allow.contains(doc_id) {
@@ -374,32 +448,57 @@ impl KnowledgeIndex {
                 }
             }
             for (ci, chunk) in doc.chunks.iter().enumerate() {
-                let mut best = chunk
+                let mut best_direct = chunk
                     .unpacked_embedding
                     .as_deref()
                     .filter(|v| v.len() == qvec.len())
                     .map(|v| dot_f32(qvec, v) as f64)
                     .unwrap_or(0.0);
+                let mut best_fu_raw = f64::NEG_INFINITY;
+                let mut best_fu_weighted = f64::NEG_INFINITY;
 
                 if let Some(anchors) = &chunk.anchor_embeddings {
                     for a in anchors {
                         if let Some(av) = a.unpacked.as_deref() {
                             if av.len() == qvec.len() {
-                                let w = a.weight.unwrap_or(1.0) as f64;
-                                best = best.max(dot_f32(qvec, av) as f64 * w);
+                                let raw_sim = dot_f32(qvec, av) as f64;
+                                let is_fu = a.kind.as_deref() == Some("followup");
+                                let default_w = if is_fu { 0.82 } else { 1.0 };
+                                let w = a
+                                    .weight
+                                    .filter(|w| w.is_finite())
+                                    .map(|w| w as f64)
+                                    .unwrap_or(default_w);
+                                let weighted = raw_sim * w;
+                                if is_fu {
+                                    best_fu_raw = best_fu_raw.max(raw_sim);
+                                    best_fu_weighted = best_fu_weighted.max(weighted);
+                                } else {
+                                    best_direct = best_direct.max(weighted);
+                                }
                             }
                         }
                     }
                 }
-                if best > 0.25 {
-                    sem_scored.push((best, doc_id.clone(), ci));
+                let follow_up_only = best_fu_raw > best_direct + 0.045
+                    && (best_fu_weighted > best_direct || best_fu_raw >= 0.88);
+                let rank_sem = if follow_up_only {
+                    (best_direct * 0.88)
+                        .max(best_fu_weighted.min(best_direct * 0.45 + best_fu_raw * 0.36))
+                } else {
+                    best_direct.max(best_fu_weighted)
+                };
+                if rank_sem > 0.25 {
+                    sem_scored.push((rank_sem, best_direct, follow_up_only, doc_id.clone(), ci));
                 }
             }
         }
         sem_scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
         // Reciprocal Rank Fusion (0.44 lexical + 0.56 semantic)
-        let mut rrf: HashMap<String, (f64, Option<f64>, String, usize)> = HashMap::new();
+        // (rrf_score, rank_sem, direct_sem, follow_up_only, doc_id, chunk_idx)
+        type RrfEntry = (f64, Option<f64>, Option<f64>, bool, String, usize);
+        let mut rrf: HashMap<String, RrfEntry> = HashMap::new();
         for (rank, hit) in lexical.iter().enumerate() {
             let key = hit.chunk_id.clone();
             let ci = self
@@ -410,31 +509,71 @@ impl KnowledgeIndex {
                 .unwrap_or(0);
             rrf.insert(
                 key,
-                (0.44 / (61.0 + rank as f64), None, hit.document_id.clone(), ci),
+                (
+                    0.44 / (61.0 + rank as f64),
+                    None,
+                    None,
+                    false,
+                    hit.document_id.clone(),
+                    ci,
+                ),
             );
         }
-        for (rank, (sem_score, doc_id, ci)) in sem_scored.into_iter().take(60).enumerate() {
+        for (rank, (rank_sem, direct_sem, follow_up_only, doc_id, ci)) in
+            sem_scored.into_iter().take(60).enumerate()
+        {
             if let Some(doc) = self.state.documents.get(&doc_id) {
                 if let Some(chunk) = doc.chunks.get(ci) {
-                    let entry = rrf
-                        .entry(chunk.id.clone())
-                        .or_insert((0.0, Some(sem_score), doc_id.clone(), ci));
+                    let entry = rrf.entry(chunk.id.clone()).or_insert((
+                        0.0,
+                        Some(rank_sem),
+                        if direct_sem > 0.0 { Some(direct_sem) } else { None },
+                        follow_up_only,
+                        doc_id.clone(),
+                        ci,
+                    ));
                     entry.0 += 0.56 / (61.0 + rank as f64);
-                    if sem_score >= 0.68 {
-                        entry.0 += sem_score * 0.005;
+                    if !follow_up_only && direct_sem >= 0.64 {
+                        entry.0 += direct_sem * 0.005;
                     }
-                    entry.1 = Some(sem_score);
+                    entry.1 = Some(rank_sem);
+                    entry.2 = if direct_sem > 0.0 {
+                        Some(direct_sem)
+                    } else {
+                        entry.2
+                    };
+                    entry.3 = follow_up_only;
                 }
             }
         }
 
-        let mut merged: Vec<_> = rrf.into_values().collect();
+        let mut merged: Vec<RrfEntry> = rrf.into_values().collect();
         merged.sort_by(|a, b| b.0.total_cmp(&a.0));
-        merged
-            .into_iter()
-            .take(limit)
-            .filter_map(|(score, sem, doc_id, ci)| self.build_hit(&doc_id, ci, score, sem))
-            .collect()
+
+        // Cap chunks per document so multi-chunk cards/sources never crowd out competing documents
+        let mut out = Vec::with_capacity(limit);
+        let mut per_doc: HashMap<String, usize> = HashMap::new();
+        for (score, sem, direct_sem, follow_up_only, doc_id, ci) in merged {
+            if out.len() >= limit {
+                break;
+            }
+            let is_card_doc = self
+                .state
+                .documents
+                .get(&doc_id)
+                .map(|d| d.source_type == "personal-card")
+                .unwrap_or(false);
+            let max_per_doc = if is_card_doc { 1 } else { 2 };
+            let count = per_doc.entry(doc_id.clone()).or_insert(0);
+            if *count >= max_per_doc {
+                continue;
+            }
+            if let Some(hit) = self.build_hit(&doc_id, ci, score, sem, direct_sem, follow_up_only) {
+                *count += 1;
+                out.push(hit);
+            }
+        }
+        out
     }
 
     fn build_hit(
@@ -443,6 +582,8 @@ impl KnowledgeIndex {
         chunk_idx: usize,
         score: f64,
         semantic_score: Option<f64>,
+        direct_semantic_score: Option<f64>,
+        follow_up_only_match: bool,
     ) -> Option<SearchHit> {
         let doc = self.state.documents.get(doc_id)?;
         let chunk = doc.chunks.get(chunk_idx)?;
@@ -472,6 +613,15 @@ impl KnowledgeIndex {
             spoken_answers: ca
                 .get("spokenAnswers")
                 .and_then(|v| serde_json::from_value::<SpokenAnswers>(v.clone()).ok()),
+            aliases: ca
+                .get("aliases")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default(),
             follow_ups: ca
                 .get("followUps")
                 .and_then(|v| v.as_array())
@@ -485,6 +635,11 @@ impl KnowledgeIndex {
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .unwrap_or("knowledge")
+                .to_string(),
+            status: ca
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ready")
                 .to_string(),
             contribution_status: ca
                 .get("contributionStatus")
@@ -502,6 +657,8 @@ impl KnowledgeIndex {
             source_type: doc.source_type.clone(),
             score,
             semantic_score,
+            direct_semantic_score,
+            follow_up_only_match,
             curated_answer,
         })
     }
@@ -630,6 +787,7 @@ impl KnowledgeIndex {
             card.tags.join("、")
         );
         let meta = serde_json::json!({
+            "profileId": card.profile_id,
             "project": card.project,
             "curatedAnswer": {
                 "title": card.title,
@@ -640,6 +798,7 @@ impl KnowledgeIndex {
                 "aliases": card.aliases,
                 "followUps": card.follow_ups,
                 "kind": card.kind,
+                "status": card.status,
                 "contributionStatus": card.contribution_status,
                 "directAnswer": card.spoken_answers.is_some(),
             }
@@ -712,16 +871,25 @@ pub fn resolve_allowed_document_ids(
         }
     }
 
-    let mut card_to_profile: HashMap<String, (&str, bool)> = HashMap::new();
-    for card in &store.state.personal_library.cards {
-        let usable = matches!(card.status.as_str(), "ready" | "confirmed");
-        card_to_profile.insert(format!("personal-{}", card.id), (card.profile_id.as_str(), usable));
-    }
-
+    let mut active_sources: HashMap<(&str, &str), &str> = HashMap::new();
     let mut source_to_profile: HashMap<String, (&str, bool)> = HashMap::new();
     for src in &store.state.personal_library.sources {
         let active = src.deleted_at.is_none();
+        if active {
+            active_sources.insert((src.profile_id.as_str(), src.id.as_str()), src.content_hash.as_str());
+        }
         source_to_profile.insert(format!("source-{}", src.id), (src.profile_id.as_str(), active));
+    }
+
+    let mut card_to_profile: HashMap<String, (&str, bool)> = HashMap::new();
+    for card in &store.state.personal_library.cards {
+        let source_ok = card.source_id.is_empty()
+            || active_sources
+                .get(&(card.profile_id.as_str(), card.source_id.as_str()))
+                .copied()
+                == Some(card.source_hash.as_str());
+        let usable = matches!(card.status.as_str(), "ready" | "confirmed") && source_ok;
+        card_to_profile.insert(format!("personal-{}", card.id), (card.profile_id.as_str(), usable));
     }
 
     let mut allowed = HashSet::with_capacity(index.state.documents.len());
@@ -1371,5 +1539,122 @@ mod tests {
         let hits = idx.search_fast("分布式限流", Some(&allowed), 10);
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|h| h.document_id != "personal-c-other" && h.document_id != "legacy-doc-other"));
+
+        // Card whose source was soft-deleted MUST also be excluded even if status is still "ready"
+        store.state.personal_library.sources.push(PersonalSource {
+            id: "src-deleted".to_string(),
+            profile_id: p_active.clone(),
+            name: "old.md".to_string(),
+            content_hash: "hash-1".to_string(),
+            deleted_at: Some("2026-12-20T00:00:00Z".to_string()),
+            ..Default::default()
+        });
+        let stale_source_card = PersonalCard {
+            id: "c-deleted-src".to_string(),
+            profile_id: p_active.clone(),
+            source_id: "src-deleted".to_string(),
+            source_hash: "hash-1".to_string(),
+            title: "已删除来源的卡片".to_string(),
+            question: "已删除来源的分布式限流？".to_string(),
+            summary: "旧内容".to_string(),
+            status: "ready".to_string(),
+            ..Default::default()
+        };
+        store.state.personal_library.cards.push(stale_source_card.clone());
+        idx.stage_personal_card(&stale_source_card).unwrap();
+        idx.commit_staged().unwrap();
+        let allowed_after = resolve_allowed_document_ids(&store, &idx, Some(&p_active)).unwrap();
+        assert!(!allowed_after.contains("personal-c-deleted-src"));
+    }
+
+    #[test]
+    fn multichunk_v08_curated_card_fuses_lexical_and_semantic_on_answer_chunk_1() {
+        let dir = tempdir().unwrap();
+        let crypt = OsCryptStore::initialize(dir.path()).unwrap();
+        let cipher = LocalDataCipher::initialize(dir.path().join("key.json"), &crypt).unwrap();
+        let mut idx = KnowledgeIndex::initialize(dir.path().join("idx.json"), cipher).unwrap();
+
+        let vec_primary = normalize_unit_vec(&[0.99, 0.10, 0.0, 0.0]).unwrap();
+        let doc_id = "personal-c-v08".to_string();
+        idx.state.documents.insert(
+            doc_id.clone(),
+            IndexedDocument {
+                document_id: doc_id.clone(),
+                knowledge_base_id: Some("kb-1".to_string()),
+                document_name: "Redis 持久化".to_string(),
+                media_type: Some("text/plain".to_string()),
+                source_type: "personal-card".to_string(),
+                metadata: serde_json::json!({
+                    "curatedAnswer": {
+                        "title": "Redis RDB 与 AOF 持久化对比",
+                        "project": "bagu-redis",
+                        "question": "Redis 的 RDB 和 AOF 持久化有什么区别？",
+                        "answer": "RDB 是定时全量快照恢复快，AOF 记录每条写命令丢数据少，生产通常开启混合持久化。",
+                        "aliases": ["Redis 持久化方式对比"],
+                        "spokenAnswers": {
+                            "quick": "RDB 全量快照恢复快，AOF 追加写日志丢数据少，线上一般用 RDB 加 AOF 混合持久化。"
+                        },
+                        "kind": "knowledge",
+                        "status": "ready"
+                    }
+                }),
+                chunks: vec![
+                    // Chunk 0: v0.8 attribution header (NO embedding, NO anchors)
+                    IndexedChunk {
+                        id: "personal-c-v08:hdr:0".to_string(),
+                        knowledge_base_id: Some("kb-1".to_string()),
+                        document_id: doc_id.clone(),
+                        document_name: "Redis 持久化".to_string(),
+                        title: "来源归属声明".to_string(),
+                        source_path: None,
+                        content: "材料归属：参考资料，个人卡片头信息。".to_string(),
+                        ordinal: 0,
+                        source_type: "personal-card".to_string(),
+                        embedding: Value::Null,
+                        embedding_model: None,
+                        anchor_embeddings: None,
+                        unpacked_embedding: None,
+                        extra: Map::new(),
+                    },
+                    // Chunk 1: true answer chunk holding embedding + multi-vector anchors!
+                    IndexedChunk {
+                        id: "personal-c-v08:ans:1".to_string(),
+                        knowledge_base_id: Some("kb-1".to_string()),
+                        document_id: doc_id.clone(),
+                        document_name: "Redis 持久化".to_string(),
+                        title: "Redis RDB 与 AOF 持久化对比".to_string(),
+                        source_path: None,
+                        content: "RDB 是定时全量快照恢复快，AOF 记录每条写命令丢数据少，生产通常开启混合持久化。".to_string(),
+                        ordinal: 1,
+                        source_type: "personal-card".to_string(),
+                        embedding: Value::Null,
+                        embedding_model: Some("text-embedding-v4".to_string()),
+                        anchor_embeddings: Some(vec![AnchorEmbedding {
+                            kind: Some("primary".to_string()),
+                            text: None,
+                            weight: Some(1.0),
+                            vector: Value::Null,
+                            unpacked: Some(vec_primary.clone()),
+                            extra: Map::new(),
+                        }]),
+                        unpacked_embedding: Some(vec_primary.clone()),
+                        extra: Map::new(),
+                    },
+                ],
+                extra: Map::new(),
+            },
+        );
+        idx.rebuild_lexical_cache();
+
+        // Lexical search MUST return chunk 1 (answer chunk), NOT chunk 0 (attribution header)
+        let fast = idx.search_fast("Redis 持久化方式对比", None, 5);
+        assert_eq!(fast.len(), 1);
+        assert_eq!(fast[0].chunk_id, "personal-c-v08:ans:1");
+
+        // Hybrid search MUST fuse lexical + semantic onto chunk 1 and emit only 1 hit for the curated doc
+        let hybrid = idx.search_hybrid("Redis RDB 和 AOF 持久化区别", Some(&vec_primary), None, 5);
+        assert_eq!(hybrid.len(), 1);
+        assert_eq!(hybrid[0].chunk_id, "personal-c-v08:ans:1");
+        assert!(hybrid[0].direct_semantic_score.unwrap() > 0.95);
     }
 }

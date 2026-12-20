@@ -370,6 +370,25 @@ fn stop_audio_meter(state: State<'_, AppState>) {
 
 // ── Stealth Overlay Window & Live Interview Session ──
 
+fn sanitize_scale_factor(scale_factor: f64) -> f64 {
+    if scale_factor.is_finite() && scale_factor > 0.25 {
+        scale_factor
+    } else {
+        1.0
+    }
+}
+
+/// Exact resolved overlay placement in both Win32 physical virtual-desktop coordinates
+/// (immune to mixed-DPI multi-monitor ambiguity) and logical DIP coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedOverlayPlacement {
+    pub phys_x: i32,
+    pub phys_y: i32,
+    pub phys_w: u32,
+    pub phys_h: u32,
+    pub logical: OverlayBounds,
+}
+
 /// Compute logical overlay bounds (x, y, w, h) inside a monitor's physical work area
 /// given its DPI scale factor so the overlay NEVER spawns off-screen on HiDPI displays.
 pub fn compute_overlay_logical_bounds(
@@ -379,11 +398,7 @@ pub fn compute_overlay_logical_bounds(
     phys_h: u32,
     scale_factor: f64,
 ) -> (f64, f64, f64, f64) {
-    let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
-        scale_factor
-    } else {
-        1.0
-    };
+    let scale = sanitize_scale_factor(scale_factor);
     let lx = phys_x as f64 / scale;
     let ly = phys_y as f64 / scale;
     let lw = (phys_w as f64 / scale).max(400.0);
@@ -396,25 +411,17 @@ pub fn compute_overlay_logical_bounds(
     (ov_x, ov_y, ov_w, ov_h)
 }
 
-/// Clamp saved logical overlay bounds strictly inside a single monitor's physical work area
-/// (converted via DPI `scale_factor`) so the overlay can never spawn off-screen or collapsed.
-pub fn clamp_overlay_bounds_to_work_area(
+fn clamp_overlay_placement_to_work_area(
     saved: OverlayBounds,
-    phys_x: i32,
-    phys_y: i32,
-    phys_w: u32,
-    phys_h: u32,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
     scale_factor: f64,
-) -> OverlayBounds {
-    let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
-        scale_factor
-    } else {
-        1.0
-    };
-    let lx = phys_x as f64 / scale;
-    let ly = phys_y as f64 / scale;
-    let lw = (phys_w as f64 / scale).max(400.0);
-    let lh = (phys_h as f64 / scale).max(400.0);
+) -> ResolvedOverlayPlacement {
+    let scale = sanitize_scale_factor(scale_factor);
+    let lw = (mon_w as f64 / scale).max(400.0);
+    let lh = (mon_h as f64 / scale).max(400.0);
 
     if !saved.x.is_finite()
         || !saved.y.is_finite()
@@ -423,14 +430,7 @@ pub fn clamp_overlay_bounds_to_work_area(
         || saved.width <= 0.0
         || saved.height <= 0.0
     {
-        let (x, y, width, height) =
-            compute_overlay_logical_bounds(phys_x, phys_y, phys_w, phys_h, scale);
-        return OverlayBounds {
-            x,
-            y,
-            width,
-            height,
-        };
+        return default_overlay_placement_for_area(mon_x, mon_y, mon_w, mon_h, scale);
     }
 
     let min_w = 340.0_f64.min(lw);
@@ -441,30 +441,100 @@ pub fn clamp_overlay_bounds_to_work_area(
     let max_h = (lh - 16.0).max(min_h);
     let height = saved.height.clamp(min_h, max_h);
 
-    let min_x = lx + 4.0;
-    let max_x = (lx + lw - width - 4.0).max(min_x);
-    let x = saved.x.clamp(min_x, max_x);
+    let phys_w = (width * scale).round().clamp(120.0, mon_w.max(120) as f64) as u32;
+    let phys_h = (height * scale).round().clamp(120.0, mon_h.max(120) as f64) as u32;
 
-    let min_y = ly + 4.0;
-    let max_y = (ly + lh - height - 4.0).max(min_y);
-    let y = saved.y.clamp(min_y, max_y);
+    let raw_px = saved
+        .physical_x
+        .unwrap_or_else(|| (saved.x * scale).round() as i32);
+    let raw_py = saved
+        .physical_y
+        .unwrap_or_else(|| (saved.y * scale).round() as i32);
 
-    OverlayBounds {
-        x,
-        y,
-        width,
-        height,
+    let max_px = (mon_x + mon_w as i32 - phys_w as i32).max(mon_x);
+    let max_py = (mon_y + mon_h as i32 - phys_h as i32).max(mon_y);
+    let phys_x = raw_px.clamp(mon_x, max_px);
+    let phys_y = raw_py.clamp(mon_y, max_py);
+
+    ResolvedOverlayPlacement {
+        phys_x,
+        phys_y,
+        phys_w,
+        phys_h,
+        logical: OverlayBounds {
+            x: (phys_x as f64 / scale).round(),
+            y: (phys_y as f64 / scale).round(),
+            width,
+            height,
+            physical_x: Some(phys_x),
+            physical_y: Some(phys_y),
+            scale_factor: Some(scale),
+        },
     }
 }
 
-/// Resolve startup logical overlay bounds from persisted prefs and connected monitors.
-/// If the saved center falls on any connected monitor, clamps within that monitor's work area;
-/// otherwise clamps safely onto the active/primary `fallback_area`.
-pub fn resolve_overlay_logical_bounds(
+fn default_overlay_placement_for_area(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    scale_factor: f64,
+) -> ResolvedOverlayPlacement {
+    let scale = sanitize_scale_factor(scale_factor);
+    let (lx, ly, width, height) =
+        compute_overlay_logical_bounds(mon_x, mon_y, mon_w, mon_h, scale);
+    let phys_w = (width * scale).round().clamp(120.0, mon_w.max(120) as f64) as u32;
+    let phys_h = (height * scale).round().clamp(120.0, mon_h.max(120) as f64) as u32;
+    let margin_right = (20.0 * scale).round() as i32;
+    let margin_edge = (8.0 * scale).round() as i32;
+    let margin_top = (28.0 * scale).round() as i32;
+    let max_px = (mon_x + mon_w as i32 - phys_w as i32).max(mon_x);
+    let max_py = (mon_y + mon_h as i32 - phys_h as i32).max(mon_y);
+    let phys_x = (mon_x + mon_w as i32 - phys_w as i32 - margin_right)
+        .max(mon_x + margin_edge)
+        .clamp(mon_x, max_px);
+    let phys_y = (mon_y + margin_top)
+        .min((mon_y + mon_h as i32 - phys_h as i32 - margin_edge).max(mon_y + margin_edge))
+        .clamp(mon_y, max_py);
+    ResolvedOverlayPlacement {
+        phys_x,
+        phys_y,
+        phys_w,
+        phys_h,
+        logical: OverlayBounds {
+            x: lx,
+            y: ly,
+            width,
+            height,
+            physical_x: Some(phys_x),
+            physical_y: Some(phys_y),
+            scale_factor: Some(scale),
+        },
+    }
+}
+
+/// Clamp saved logical overlay bounds strictly inside a single monitor's physical work area
+/// (converted via DPI `scale_factor`) so the overlay can never spawn off-screen or collapsed.
+pub fn clamp_overlay_bounds_to_work_area(
+    saved: OverlayBounds,
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: u32,
+    phys_h: u32,
+    scale_factor: f64,
+) -> OverlayBounds {
+    clamp_overlay_placement_to_work_area(saved, phys_x, phys_y, phys_w, phys_h, scale_factor)
+        .logical
+}
+
+/// Resolve exact startup overlay placement (both physical Win32 coordinates and logical bounds)
+/// from persisted prefs and connected monitors. Uses non-overlapping physical monitor work areas
+/// when `physical_x/y` are present so mixed-DPI multi-monitor setups restore with 0px drift.
+pub fn resolve_overlay_placement(
     saved: Option<OverlayBounds>,
     available_work_areas: &[(i32, i32, u32, u32, f64)],
     fallback_area: (i32, i32, u32, u32, f64),
-) -> OverlayBounds {
+) -> ResolvedOverlayPlacement {
     if let Some(bounds) = saved {
         if bounds.x.is_finite()
             && bounds.y.is_finite()
@@ -473,31 +543,73 @@ pub fn resolve_overlay_logical_bounds(
             && bounds.width > 0.0
             && bounds.height > 0.0
         {
-            let cx = bounds.x + bounds.width * 0.5;
-            let cy = bounds.y + bounds.height * 0.5;
-            let matched = available_work_areas
-                .iter()
-                .copied()
-                .find(|&(px, py, pw, ph, sf)| {
-                    let scale = if sf.is_finite() && sf > 0.25 { sf } else { 1.0 };
-                    let lx = px as f64 / scale;
-                    let ly = py as f64 / scale;
-                    let lw = (pw as f64 / scale).max(400.0);
-                    let lh = (ph as f64 / scale).max(400.0);
+            let matched = if let (Some(px), Some(py)) = (bounds.physical_x, bounds.physical_y) {
+                let saved_scale = bounds
+                    .scale_factor
+                    .map(sanitize_scale_factor)
+                    .unwrap_or_else(|| sanitize_scale_factor(fallback_area.4));
+                let est_w = (bounds.width * saved_scale).round().max(120.0) as i32;
+                let est_h = (bounds.height * saved_scale).round().max(120.0) as i32;
+                let cx = px + est_w / 2;
+                let cy = py + est_h / 2;
+
+                available_work_areas
+                    .iter()
+                    .copied()
+                    .find(|&(mx, my, mw, mh, _)| {
+                        cx >= mx && cx <= mx + mw as i32 && cy >= my && cy <= my + mh as i32
+                    })
+                    .or_else(|| {
+                        available_work_areas
+                            .iter()
+                            .copied()
+                            .filter_map(|area| {
+                                let (mx, my, mw, mh, _) = area;
+                                let ix = (px + est_w).min(mx + mw as i32) - px.max(mx);
+                                let iy = (py + est_h).min(my + mh as i32) - py.max(my);
+                                if ix > 0 && iy > 0 {
+                                    Some(((ix as i64) * (iy as i64), area))
+                                } else {
+                                    None
+                                }
+                            })
+                            .max_by_key(|(overlap, _)| *overlap)
+                            .map(|(_, area)| area)
+                    })
+            } else {
+                // Legacy logical-only bounds: check fallback monitor first to avoid mixed-DPI overlap ambiguity
+                let cx = bounds.x + bounds.width * 0.5;
+                let cy = bounds.y + bounds.height * 0.5;
+                let in_logical = |area: (i32, i32, u32, u32, f64)| {
+                    let s = sanitize_scale_factor(area.4);
+                    let lx = area.0 as f64 / s;
+                    let ly = area.1 as f64 / s;
+                    let lw = (area.2 as f64 / s).max(400.0);
+                    let lh = (area.3 as f64 / s).max(400.0);
                     cx >= lx && cx <= lx + lw && cy >= ly && cy <= ly + lh
-                });
-            let (px, py, pw, ph, sf) = matched.unwrap_or(fallback_area);
-            return clamp_overlay_bounds_to_work_area(bounds, px, py, pw, ph, sf);
+                };
+                if in_logical(fallback_area) {
+                    Some(fallback_area)
+                } else {
+                    available_work_areas.iter().copied().find(|&a| in_logical(a))
+                }
+            };
+
+            let (mx, my, mw, mh, sf) = matched.unwrap_or(fallback_area);
+            return clamp_overlay_placement_to_work_area(bounds, mx, my, mw, mh, sf);
         }
     }
-    let (px, py, pw, ph, sf) = fallback_area;
-    let (x, y, width, height) = compute_overlay_logical_bounds(px, py, pw, ph, sf);
-    OverlayBounds {
-        x,
-        y,
-        width,
-        height,
-    }
+    let (mx, my, mw, mh, sf) = fallback_area;
+    default_overlay_placement_for_area(mx, my, mw, mh, sf)
+}
+
+/// Resolve startup logical overlay bounds from persisted prefs and connected monitors.
+pub fn resolve_overlay_logical_bounds(
+    saved: Option<OverlayBounds>,
+    available_work_areas: &[(i32, i32, u32, u32, f64)],
+    fallback_area: (i32, i32, u32, u32, f64),
+) -> OverlayBounds {
+    resolve_overlay_placement(saved, available_work_areas, fallback_area).logical
 }
 
 fn capture_overlay_logical_bounds(win: &WebviewWindow) -> Option<OverlayBounds> {
@@ -510,21 +622,21 @@ fn capture_overlay_logical_bounds(win: &WebviewWindow) -> Option<OverlayBounds> 
     if pos.x <= -16000 || pos.y <= -16000 || size.width < 120 || size.height < 120 {
         return None;
     }
-    let raw_scale = win.scale_factor().unwrap_or(1.0);
-    let scale = if raw_scale.is_finite() && raw_scale > 0.25 {
-        raw_scale
-    } else {
-        1.0
-    };
+    let scale = sanitize_scale_factor(win.scale_factor().unwrap_or(1.0));
     Some(OverlayBounds {
         x: (pos.x as f64 / scale).round(),
         y: (pos.y as f64 / scale).round(),
         width: (size.width as f64 / scale).round(),
         height: (size.height as f64 / scale).round(),
+        physical_x: Some(pos.x),
+        physical_y: Some(pos.y),
+        scale_factor: Some(scale),
     })
 }
 
 fn persist_overlay_bounds_now(app: &AppHandle, state: &AppState) {
+    // Supersede any pending debounced save task so it cannot race with synchronous flush
+    state.overlay_bounds_save_seq.fetch_add(1, Ordering::AcqRel);
     if let Some(overlay) = app.get_webview_window("overlay") {
         if let Some(bounds) = capture_overlay_logical_bounds(&overlay) {
             let mut store = state.desktop_prefs.write();
@@ -562,7 +674,9 @@ fn schedule_overlay_bounds_save(win: &WebviewWindow, state: &AppState) {
 }
 
 fn shutdown_background_resources(app: &AppHandle, state: &AppState) {
-    state.is_shutting_down.store(true, Ordering::Release);
+    if state.is_shutting_down.swap(true, Ordering::AcqRel) {
+        return;
+    }
     persist_overlay_bounds_now(app, state);
     if let Some(h) = state.meter_handle.lock().take() {
         h.stop();
@@ -623,12 +737,11 @@ fn ensure_overlay_window(app: &AppHandle, state: &AppState) -> Result<WebviewWin
         (wx, wy, ww.max(1) as u32, wh.max(1) as u32, 1.0)
     };
     let saved_bounds = state.desktop_prefs.read().prefs.overlay_bounds;
-    let ov = resolve_overlay_logical_bounds(saved_bounds, &available_areas, fallback_area);
+    let placement = resolve_overlay_placement(saved_bounds, &available_areas, fallback_area);
 
     let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html#/overlay".into()))
         .title("Cheat Bluff Live")
-        .inner_size(ov.width, ov.height)
-        .position(ov.x, ov.y)
+        .inner_size(placement.logical.width, placement.logical.height)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -638,6 +751,14 @@ fn ensure_overlay_window(app: &AppHandle, state: &AppState) -> Result<WebviewWin
         .build()
         .map_err(|e| format!("创建隐身悬浮窗失败: {}", e))?;
 
+    // Apply exact physical Win32 virtual-desktop placement so mixed-DPI secondary monitors
+    // restore with 0px drift (never relying on ambiguous logical-position monitor guessing).
+    let target_pos = tauri::PhysicalPosition::new(placement.phys_x, placement.phys_y);
+    let target_size = tauri::PhysicalSize::new(placement.phys_w, placement.phys_h);
+    let _ = overlay.set_position(target_pos);
+    let _ = overlay.set_size(target_size);
+    let _ = overlay.set_position(target_pos);
+
     // Start in interactive mode (user can toggle passive click-through anytime with Ctrl+Alt+I)
     *state.overlay_passive.lock() = false;
     let _ = overlay.set_content_protected(true);
@@ -645,6 +766,8 @@ fn ensure_overlay_window(app: &AppHandle, state: &AppState) -> Result<WebviewWin
     register_own_hwnd(state, hwnd);
     let ov_clone = overlay.clone();
     let _ = overlay.run_on_main_thread(move || {
+        let _ = ov_clone.set_position(target_pos);
+        let _ = ov_clone.set_size(target_size);
         let _ = ov_clone.set_content_protected(true);
         let _ = apply_capture_stealth(hwnd, true);
         let _ = ov_clone.set_ignore_cursor_events(false);
@@ -1881,6 +2004,9 @@ pub fn run() {
                 for delay_ms in [150u64, 500, 1200] {
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                     if let Some(st) = delayed_handle.try_state::<AppState>() {
+                        if st.is_shutting_down.load(Ordering::Acquire) {
+                            break;
+                        }
                         let _ = enforce_window_stealth(&delayed_handle, &st);
                     } else {
                         break;
@@ -2169,6 +2295,9 @@ mod integration_tests {
             y: 120.0,
             width: 560.0,
             height: 640.0,
+            physical_x: Some(360),
+            physical_y: Some(180),
+            scale_factor: Some(1.5),
         };
         store.prefs.overlay_bounds = Some(saved);
         store.save().unwrap();
@@ -2179,11 +2308,64 @@ mod integration_tests {
         let raw_json: Value = serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
         assert_eq!(raw_json["windowState"]["isMaximized"], false);
         assert_eq!(raw_json["overlayBounds"]["x"], 240.0);
+        assert_eq!(raw_json["overlayBounds"]["physicalX"], 360);
 
         // Restoring on 150% HiDPI laptop (2560x1528 physical = 1706.7 x 1018.7 logical) preserves exact bounds
         let primary = (0, 0, 2560, 1528, 1.5);
         let restored = resolve_overlay_logical_bounds(reloaded.prefs.overlay_bounds, &[primary], primary);
         assert_eq!(restored, saved);
+
+        // Mixed-DPI dual monitors: Primary 1920x1040 @ 1.0x + Right secondary 2560x1400 @ 1.5x at phys x=1920.
+        // Note: phys x=2000 on secondary divides to logical 1333, which overlaps primary [0..1920]!
+        // Using exact physical coordinates MUST keep it on the secondary monitor with 0px drift!
+        let mon_primary = (0, 0, 1920, 1040, 1.0);
+        let mon_right_hidpi = (1920, 0, 2560, 1400, 1.5);
+        let mon_left_neg = (-1920, 0, 1920, 1040, 1.0);
+        let monitors = [mon_primary, mon_right_hidpi, mon_left_neg];
+
+        let on_right = OverlayBounds {
+            x: 1333.0,
+            y: 67.0,
+            width: 520.0,
+            height: 600.0,
+            physical_x: Some(2000),
+            physical_y: Some(100),
+            scale_factor: Some(1.5),
+        };
+        let p_right = resolve_overlay_placement(Some(on_right), &monitors, mon_primary);
+        assert_eq!(p_right.phys_x, 2000, "must stay on right HiDPI secondary monitor with 0px drift");
+        assert_eq!(p_right.phys_y, 100);
+        assert_eq!(p_right.phys_w, 780);
+        assert_eq!(p_right.phys_h, 900);
+
+        // Overlay on primary monitor at (1300, 100) @ 1.0x MUST stay on primary monitor!
+        let on_primary = OverlayBounds {
+            x: 1300.0,
+            y: 100.0,
+            width: 520.0,
+            height: 600.0,
+            physical_x: Some(1300),
+            physical_y: Some(100),
+            scale_factor: Some(1.0),
+        };
+        let p_primary = resolve_overlay_placement(Some(on_primary), &monitors, mon_primary);
+        assert_eq!(p_primary.phys_x, 1300);
+        assert_eq!(p_primary.phys_y, 100);
+        assert_eq!(p_primary.phys_w, 520);
+
+        // Overlay on negative-coordinate left monitor MUST restore exact negative physical origin
+        let on_left = OverlayBounds {
+            x: -1600.0,
+            y: 120.0,
+            width: 500.0,
+            height: 580.0,
+            physical_x: Some(-1600),
+            physical_y: Some(120),
+            scale_factor: Some(1.0),
+        };
+        let p_left = resolve_overlay_placement(Some(on_left), &monitors, mon_primary);
+        assert_eq!(p_left.phys_x, -1600);
+        assert_eq!(p_left.phys_y, 120);
 
         // Restoring saved bounds from an unplugged external monitor (x = 3200) clamps strictly inside primary monitor
         let offscreen = OverlayBounds {
@@ -2191,13 +2373,14 @@ mod integration_tests {
             y: -400.0,
             width: 2400.0,
             height: 1500.0,
+            physical_x: Some(4800),
+            physical_y: Some(-600),
+            scale_factor: Some(1.5),
         };
-        let clamped = resolve_overlay_logical_bounds(Some(offscreen), &[primary], primary);
-        let lw = 2560.0 / 1.5;
-        let lh = 1528.0 / 1.5;
-        assert!(clamped.x >= 0.0 && clamped.x + clamped.width <= lw);
-        assert!(clamped.y >= 0.0 && clamped.y + clamped.height <= lh);
-        assert!(clamped.width >= 340.0 && clamped.height >= 320.0);
+        let clamped_place = resolve_overlay_placement(Some(offscreen), &[primary], primary);
+        assert!(clamped_place.phys_x >= 0 && clamped_place.phys_x + clamped_place.phys_w as i32 <= 2560);
+        assert!(clamped_place.phys_y >= 0 && clamped_place.phys_y + clamped_place.phys_h as i32 <= 1528);
+        assert!(clamped_place.logical.width >= 340.0 && clamped_place.logical.height >= 320.0);
     }
 
     #[test]

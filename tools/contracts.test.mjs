@@ -54,7 +54,7 @@ test("no bare Alt+1/2/3 or Alt+D global shortcut hijacking in Rust backend", asy
   );
 });
 
-test("OverlayView sends full structured follow-up question and surfaces transcript trigger errors", async () => {
+test("OverlayView sends full structured follow-up question, handles cancelled turns cleanly, and surfaces transcript trigger errors", async () => {
   const overlayTsx = await readFile("src/pages/OverlayView.tsx", "utf8");
   assert.ok(
     overlayTsx.includes("parseFollowUpChips") && overlayTsx.includes("text: fq.question"),
@@ -64,5 +64,9 @@ test("OverlayView sends full structured follow-up question and surfaces transcri
     overlayTsx.includes("triggerAnswer({ text: t.text, useLatestTranscript: false }).catch(() => {})"),
     false,
     "OverlayView transcript answer button must not swallow errors silently",
+  );
+  assert.ok(
+    overlayTsx.includes('turn.status === "cancelled"') && overlayTsx.includes('currentLength !== "deep"'),
+    "OverlayView must render cancelled turns cleanly and hide hot-slot badge in deep length mode",
   );
 });

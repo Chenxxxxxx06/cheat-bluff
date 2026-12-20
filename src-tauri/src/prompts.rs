@@ -7,7 +7,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 
 static CODING_EXPLICIT_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:leetcode|力扣|手撕|编程题|算法题|写.{0,10}(?:代码|函数|程序)|给.{0,8}(?:完整代码|可运行代码)|implement|write (?:a |the )?(?:function|code))").unwrap()
+    Regex::new(r"(?i)(?:leetcode|力扣|手撕|编程题|算法题|(?:手写|写)[^。！？]{0,28}(?:代码|函数|程序)|给.{0,12}(?:完整代码|可运行代码)|implement|write (?:a |the )?(?:function|code))").unwrap()
 });
 static CODING_OP_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?:实现|反转|翻转|合并|遍历|检测|判断|找出|计算|求解|返回|求)[^。！？]{0,18}(?:链表|二叉树|数组|字符串|节点|路径|两数之和|排序|子串|子序列)|(?:链表|二叉树|数组).{0,8}(?:反转|翻转|合并|判环|去重)").unwrap()

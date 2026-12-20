@@ -523,6 +523,9 @@ export function OverlayView() {
                     {turn.question}
                   </span>
                   <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                    {turn.status === "cancelled" && (
+                      <span className="badge badge-warning">已中断</span>
+                    )}
                     {turn.answerSource && (
                       <span className="badge badge-accent">
                         {SOURCE_LABELS[turn.answerSource] ?? turn.answerSource}
@@ -534,8 +537,12 @@ export function OverlayView() {
                   </div>
                 </div>
 
-                {turn.error ? (
+                {turn.status === "failed" && turn.error ? (
                   <div style={{ color: "var(--danger)", fontSize: 13 }}>{turn.error}</div>
+                ) : turn.status === "cancelled" && !turn.content ? (
+                  <div style={{ color: "var(--fg-muted)", fontSize: 12.5 }}>
+                    已中断，等待下一轮提问
+                  </div>
                 ) : (
                   <RichAnswerText content={turn.content || "正在组织口述要点..."} fontSize={fontSize} />
                 )}
@@ -561,12 +568,14 @@ export function OverlayView() {
                       继续深挖 (Ctrl+Alt+D)
                     </button>
                     {turn.followUps.map((fq, fIdx) => {
-                      const isHot = (hotFollowUps[turn.messageId] ?? []).some(
-                        (hq) =>
-                          hq === fq.question ||
-                          hq.includes(fq.question) ||
-                          fq.question.includes(hq),
-                      );
+                      const isHot =
+                        currentLength !== "deep" &&
+                        (hotFollowUps[turn.messageId] ?? []).some(
+                          (hq) =>
+                            hq === fq.question ||
+                            hq.includes(fq.question) ||
+                            fq.question.includes(hq),
+                        );
                       return (
                         <button
                           key={fIdx}

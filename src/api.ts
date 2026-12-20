@@ -18,7 +18,15 @@ export interface DesktopPrefs {
   defaultAnswerLength: "quick" | "standard" | "deep" | string;
   overlayOpacity: number;
   overlayFontSize: number;
-  overlayBounds?: { x: number; y: number; width: number; height: number } | null;
+  overlayBounds?: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    physicalX?: number | null;
+    physicalY?: number | null;
+    scaleFactor?: number | null;
+  } | null;
 }
 
 export interface PublicConnectionProfile {

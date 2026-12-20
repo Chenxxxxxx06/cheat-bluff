@@ -16,7 +16,7 @@ const buf = await readFile(targetPath);
 const asciiText = buf.toString("latin1");
 const utf16Text = buf.toString("utf16le");
 
-const userPathRe = new RegExp("[A-Za-z]:\\\\Users\\\\[^\\x00\"'\\r\\n]{1,120}", "gi");
+const userPathRe = new RegExp("[A-Za-z]:[\\\\/]Users[\\\\/][^\\x00\"'\\r\\n]{1,120}", "gi");
 const posixUserPathRe = /\/Users\/[A-Za-z0-9._-]{2,}\/[^\x00"'\r\n]{1,80}/g;
 
 const username = os.userInfo().username;

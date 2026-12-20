@@ -19,8 +19,8 @@ use crate::knowledge::{
     KnowledgeIndex, SearchHit,
 };
 use crate::prompts::{
-    build_realtime_system_prompt, classify_question_type, is_counterfactual_question,
-    normalize_answer_length, resolve_max_tokens, RealtimePromptOptions,
+    build_realtime_system_prompt, classify_question_type, is_coding_request,
+    is_counterfactual_question, normalize_answer_length, resolve_max_tokens, RealtimePromptOptions,
 };
 use crate::screen_prereader::{is_screen_coding_trigger, PreReadCodingProblem, ScreenPreReaderState};
 use crate::settings::{AiSettingsStore, DesktopPrefsStore};
@@ -33,7 +33,9 @@ use crate::trajectory::{
 use crate::win32_stealth::{capture_screen_bgra, encode_frame_for_vision};
 use crate::win_ocr;
 use anyhow::{anyhow, Result};
+use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,8 +90,65 @@ pub fn build_followup_chips(follow_ups: &[String]) -> Vec<FollowUpChip> {
     out
 }
 
+static NEGATION_CONSTRAINT_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:不用|不能用|不要用|不准用|不许用|禁止(?:使用|用)?|不借助|不依赖|没有.{1,12}时|在没有.{1,14}下|除了.{1,18}(?:以外|之外|还有))").unwrap()
+});
+static MULTI_QUESTION_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[？?].+[？?]").unwrap());
+
+fn card_passes_direct_guards(question: &str, card_header: &str, spoken_text: &str) -> bool {
+    if is_counterfactual_question(question) {
+        return false;
+    }
+    if MULTI_QUESTION_RE.is_match(question) && !MULTI_QUESTION_RE.is_match(card_header) {
+        return false;
+    }
+    if NEGATION_CONSTRAINT_RE.is_match(question) && !NEGATION_CONSTRAINT_RE.is_match(card_header) {
+        return false;
+    }
+    if is_coding_request(question) && !spoken_text.contains("```") {
+        return false;
+    }
+    true
+}
+
+/// Determine whether a question is genuinely a deep-dive continuation of the immediately
+/// preceding turn rather than a brand-new topic that happens to contain words like "底层原理".
+pub fn is_deep_dive_continuation(
+    question: &str,
+    traj: &TrajectoryAnalysis,
+    recent_turns: &[(String, String)],
+    explicit_deep_dive: bool,
+) -> bool {
+    if explicit_deep_dive {
+        return true;
+    }
+    if !traj.is_deep_dive || recent_turns.is_empty() {
+        return false;
+    }
+    let Some((prev_q, prev_a)) = recent_turns.last() else {
+        return false;
+    };
+    let mut prev_terms = extract_core_terms(prev_q);
+    let prev_a_head: String = prev_a.chars().take(240).collect();
+    prev_terms.extend(extract_core_terms(&prev_a_head));
+
+    if traj.core_terms.is_empty() {
+        return true;
+    }
+    if traj.core_terms.intersection(&prev_terms).next().is_some() {
+        return true;
+    }
+    // Short anaphoric follow-ups ("再展开细说一下底层细节？") with no new ASCII technical entity
+    let has_new_ascii_entity = traj
+        .core_terms
+        .iter()
+        .any(|t| t.is_ascii() && !prev_terms.contains(t));
+    !has_new_ascii_entity && question.chars().count() <= 18
+}
+
 /// Path 2 gate: high-confidence lexical direct-hit on verified personal/shared cards,
-/// explicitly bypassed for screenshots, deep dives, screen coding problems, and What-if counterfactuals.
+/// explicitly bypassed for screenshots, deep-dive continuations, screen coding problems,
+/// What-if counterfactuals, negation constraints, multi-part questions, and unconfirmed personal cards.
 pub fn select_lexical_curated_direct_hit(
     store: &ReplicaDataStore,
     profile_id: Option<&str>,
@@ -106,14 +165,29 @@ pub fn select_lexical_curated_direct_hit(
     {
         return None;
     }
-    match_verified_card_fast(store, profile_id, question, answer_length)
-        .filter(|(_, _, score)| *score >= 0.72)
-        .map(|(card, text, _)| (card.id.clone(), text, card.follow_ups.clone()))
+    let (card, text, score) = match_verified_card_fast(store, profile_id, question, answer_length)?;
+    if score < 0.72 {
+        return None;
+    }
+    if card.kind == "personal" && card.status != "confirmed" {
+        return None;
+    }
+    let header = format!(
+        "{} {} {}",
+        card.title,
+        card.question,
+        card.aliases.join(" ")
+    );
+    if !card_passes_direct_guards(question, &header, &text) {
+        return None;
+    }
+    Some((card.id.clone(), text, card.follow_ups.clone()))
 }
 
 /// Path 4 gate: high-confidence semantic multi-vector curated card direct-hit after `search_hybrid`.
-/// Requires `curated_answer` with non-empty `spoken_answers`, strong `semantic_score >= 0.78`,
-/// clear separation from the next distinct competing document, and non-counterfactual context.
+/// Evaluates eligible curated hits by `direct_semantic_score` (ignoring `followup`-only matches),
+/// requires strong `>= 0.78` confidence, clear separation from the strongest competing distinct
+/// document (excluding the card's own source document), and passes counterfactual/negation/coding guards.
 pub fn select_semantic_curated_direct_hit(
     hits: &[SearchHit],
     question: &str,
@@ -121,6 +195,7 @@ pub fn select_semantic_curated_direct_hit(
     include_screenshot: bool,
     is_deep_dive: bool,
     has_preread_problem: bool,
+    store: Option<&ReplicaDataStore>,
 ) -> Option<(String, String, Vec<String>, String)> {
     if include_screenshot
         || is_deep_dive
@@ -129,61 +204,110 @@ pub fn select_semantic_curated_direct_hit(
     {
         return None;
     }
-    let top = hits.first()?;
-    let top_sem = top.semantic_score?;
-    if top_sem < 0.78 {
-        return None;
+
+    let mut best_candidate: Option<(&SearchHit, f64, String, Vec<String>, String)> = None;
+    for hit in hits {
+        if hit.follow_up_only_match {
+            continue;
+        }
+        let Some(direct_sem) = hit.direct_semantic_score.or(hit.semantic_score) else {
+            continue;
+        };
+        if direct_sem < 0.78 {
+            continue;
+        }
+        let Some(curated) = hit.curated_answer.as_ref() else {
+            continue;
+        };
+        if curated.direct_answer == Some(false) {
+            continue;
+        }
+        if curated.kind == "personal" && curated.status != "confirmed" {
+            continue;
+        }
+        let Some(spoken) = curated
+            .spoken_answers
+            .as_ref()
+            .and_then(|sa| sa.pick(answer_length))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let header = format!(
+            "{} {} {}",
+            curated.title,
+            curated.question,
+            curated.aliases.join(" ")
+        );
+        if !card_passes_direct_guards(question, &header, spoken) {
+            continue;
+        }
+        if best_candidate
+            .as_ref()
+            .map(|(_, s, ..)| direct_sem > *s)
+            .unwrap_or(true)
+        {
+            best_candidate = Some((
+                hit,
+                direct_sem,
+                curated.card_id.clone(),
+                curated.follow_ups.clone(),
+                spoken.to_string(),
+            ));
+        }
     }
-    let curated = top.curated_answer.as_ref()?;
-    if curated.direct_answer == Some(false) {
-        return None;
-    }
-    let spoken = curated
-        .spoken_answers
-        .as_ref()
-        .and_then(|sa| sa.pick(answer_length))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())?;
+
+    let (top, top_sem, card_id, follow_ups, spoken) = best_candidate?;
+
+    // Resolve the card's own raw source document ID so it does not falsely block its own curated card
+    let own_source_doc_id = store.and_then(|st| {
+        st.state
+            .personal_library
+            .cards
+            .iter()
+            .find(|c| c.id == card_id && !c.source_id.is_empty())
+            .map(|c| format!("source-{}", c.source_id))
+    });
 
     let second_sem = hits
         .iter()
-        .skip(1)
-        .filter(|h| h.document_id != top.document_id)
-        .filter_map(|h| h.semantic_score)
+        .filter(|h| {
+            h.document_id != top.document_id
+                && own_source_doc_id.as_deref() != Some(h.document_id.as_str())
+        })
+        .filter_map(|h| h.direct_semantic_score.or(h.semantic_score))
         .fold(0.0_f64, f64::max);
     let min_margin = if top_sem >= 0.88 { 0.025 } else { 0.04 };
     if second_sem > 0.0 && (top_sem - second_sem) < min_margin {
         return None;
     }
 
-    Some((
-        curated.card_id.clone(),
-        spoken.to_string(),
-        curated.follow_ups.clone(),
-        top.chunk_id.clone(),
-    ))
+    Some((card_id, spoken, follow_ups, top.chunk_id.clone()))
 }
 
 /// Decide whether speculative LLM pre-warming should be skipped because an instant local hit
 /// (verified card direct-hit or parent-scoped hot follow-up slot) is already ready.
+#[allow(clippy::too_many_arguments)]
 pub fn has_instant_local_hit_ready(
     store: &ReplicaDataStore,
     hot_cache: &FollowUpHotCache,
     profile_id: Option<&str>,
     parent_message_id: Option<&str>,
+    recent_turns: &[(String, String)],
     question: &str,
     answer_length: &str,
     traj: &TrajectoryAnalysis,
 ) -> bool {
-    if !traj.is_deep_dive
-        && answer_length != "deep"
+    if answer_length != "deep"
         && hot_cache
             .match_slot(question, parent_message_id, answer_length)
             .is_some()
     {
         return true;
     }
-    if !traj.is_deep_dive
+    let deep_cont = is_deep_dive_continuation(question, traj, recent_turns, false);
+    !deep_cont
         && !traj.is_visual_deictic
         && select_lexical_curated_direct_hit(
             store,
@@ -195,14 +319,11 @@ pub fn has_instant_local_hit_ready(
             false,
         )
         .is_some()
-    {
-        return true;
-    }
-    false
 }
 
 /// Apply an interviewer barge-in cue ("等等/先不聊这个/换个问题") to session state:
-/// clears stale setup prefix, cancels off-topic speculative draft, and cancels any active
+/// clears stale setup prefix, cancels off-topic speculative draft & follow-up warmup,
+/// clears stale hot-cache slots and auto-trigger cooldown on topic pivot, and cancels any active
 /// streaming answer that belongs to an older topic (without self-cancelling an already-started
 /// answer for this exact barge-in question). Returns cancelled `request_id` if an active answer stopped.
 fn apply_barge_in_to_session(
@@ -211,6 +332,19 @@ fn apply_barge_in_to_session(
     traj: &TrajectoryAnalysis,
 ) -> Option<String> {
     s.pending_interviewer_prefix = None;
+
+    let last_terms = extract_core_terms(&s.last_answered_question);
+    let same_topic = s.last_answered_question == question
+        || (!traj.core_terms.is_empty()
+            && trajectory_overlap(&last_terms, &traj.core_terms) >= 0.55);
+
+    if !same_topic {
+        if let Some(wc) = s.warmup_cancel.take() {
+            wc.cancel();
+        }
+        s.hot_cache.clear();
+        s.last_auto_trigger_at = None;
+    }
 
     if let Some(spec) = s.speculative.take() {
         let keep_spec = !traj.core_terms.is_empty()
@@ -222,16 +356,10 @@ fn apply_barge_in_to_session(
         }
     }
 
-    if s.active_answer.is_some() {
-        let last_terms = extract_core_terms(&s.last_answered_question);
-        let same_topic = s.last_answered_question == question
-            || (!traj.core_terms.is_empty()
-                && trajectory_overlap(&last_terms, &traj.core_terms) >= 0.55);
-        if !same_topic {
-            if let Some(active) = s.active_answer.take() {
-                active.cancel.cancel();
-                return Some(active.request_id);
-            }
+    if s.active_answer.is_some() && !same_topic {
+        if let Some(active) = s.active_answer.take() {
+            active.cancel.cancel();
+            return Some(active.request_id);
         }
     }
     None
@@ -919,11 +1047,14 @@ impl RealtimeManager {
                         let st = self.store.read();
                         let mut guard = self.active.lock();
                         if let Some(s) = guard.as_mut() {
+                            let recent_vec: Vec<(String, String)> =
+                                s.recent_turns.iter().cloned().collect();
                             let ready = has_instant_local_hit_ready(
                                 &st,
                                 &s.hot_cache,
                                 profile_id.as_deref(),
                                 s.last_assistant_message_id.as_deref(),
+                                &recent_vec,
                                 &combined_question,
                                 &answer_length,
                                 &traj,
@@ -1256,6 +1387,9 @@ impl RealtimeManager {
             s.pending_interviewer_prefix = None;
 
             let traj = analyze_trajectory(&q);
+            let recent_turns_vec: Vec<(String, String)> =
+                s.recent_turns.iter().cloned().collect();
+            let deep_dive_cont = is_deep_dive_continuation(&q, &traj, &recent_turns_vec, is_dd);
             let preread = if is_screen_coding_trigger(&q, traj.is_visual_deictic) {
                 s.prereader.fresh_problem(now_epoch_ms()).cloned()
             } else {
@@ -1270,8 +1404,8 @@ impl RealtimeManager {
                 len,
                 q,
                 parent_id,
-                is_dd || traj.is_deep_dive,
-                s.recent_turns.iter().cloned().collect::<Vec<_>>(),
+                deep_dive_cont,
+                recent_turns_vec,
                 hot,
                 spec,
                 preread,
@@ -1512,24 +1646,26 @@ impl RealtimeManager {
             None
         };
 
-        let hits = {
+        let (hits, semantic_direct_hit) = {
             let st = self.store.read();
             let idx = self.knowledge.read();
             let allowed = resolve_allowed_document_ids(&st, &idx, profile_id.as_deref());
-            idx.search_hybrid(&resolved_question, query_vec.as_deref(), allowed.as_ref(), 5)
-        };
-
-        // Path 4a: Multi-vector semantic curated card direct-hit (zero-LLM paraphrased card match!)
-        if let Some((_card_id, card_answer, follow_ups, chunk_id)) =
-            select_semantic_curated_direct_hit(
-                &hits,
+            let all_hits =
+                idx.search_hybrid(&resolved_question, query_vec.as_deref(), allowed.as_ref(), 8);
+            let direct = select_semantic_curated_direct_hit(
+                &all_hits,
                 &resolved_question,
                 &answer_length,
                 include_screenshot,
                 is_deep_dive,
                 preread_problem.is_some(),
-            )
-        {
+                Some(&st),
+            );
+            (all_hits.into_iter().take(5).collect::<Vec<_>>(), direct)
+        };
+
+        // Path 4a: Multi-vector semantic curated card direct-hit (zero-LLM paraphrased card match!)
+        if let Some((_card_id, card_answer, follow_ups, chunk_id)) = semantic_direct_hit {
             return self.finish_and_persist_answer(
                 &interview_id,
                 &request_id,
@@ -1697,20 +1833,26 @@ impl RealtimeManager {
                 )
             }
             Err(err) => {
-                let status = if cancel.is_cancelled() {
-                    "cancelled"
+                if cancel.is_cancelled() {
+                    let _ = self.app.emit(
+                        "interview:event",
+                        serde_json::json!({
+                            "type": "answer_finish",
+                            "requestId": request_id,
+                            "status": "cancelled",
+                        }),
+                    );
                 } else {
-                    "failed"
-                };
-                let _ = self.app.emit(
-                    "interview:event",
-                    serde_json::json!({
-                        "type": "answer_finish",
-                        "requestId": request_id,
-                        "status": status,
-                        "error": err.to_string(),
-                    }),
-                );
+                    let _ = self.app.emit(
+                        "interview:event",
+                        serde_json::json!({
+                            "type": "answer_finish",
+                            "requestId": request_id,
+                            "status": "failed",
+                            "error": err.to_string(),
+                        }),
+                    );
+                }
                 Err(err)
             }
         }
@@ -1835,12 +1977,16 @@ impl RealtimeManager {
             s.store_dirty.store(true, Ordering::Release);
         }
 
-        // Asynchronously warm Follow-Up Hot Cache Slots for next turn!
+        // Asynchronously warm Follow-Up Hot Cache Slots for next turn using deduplicated chip questions!
+        let warmup_questions: Vec<String> = followup_chips
+            .iter()
+            .map(|c| c.question.clone())
+            .collect();
         self.spawn_followup_hot_warmup(
             assistant_msg_id.to_string(),
             question.to_string(),
             answer_text.to_string(),
-            follow_ups,
+            warmup_questions,
         );
 
         Ok(answer_text.to_string())
@@ -2048,6 +2194,8 @@ mod tests {
             source_type: "personal-card".to_string(),
             score: 0.02,
             semantic_score: Some(0.92),
+            direct_semantic_score: Some(0.92),
+            follow_up_only_match: false,
             curated_answer: Some(CuratedAnswerHit {
                 card_id: "card-redis-penetration".to_string(),
                 title: "Redis 缓存穿透防护".to_string(),
@@ -2059,19 +2207,57 @@ mod tests {
                     standard: Some("标准文本".to_string()),
                     deep: None,
                 }),
+                aliases: vec![],
                 follow_ups: vec![],
                 kind: "knowledge".to_string(),
+                status: "ready".to_string(),
                 contribution_status: None,
                 direct_answer: Some(true),
             }),
         };
         assert!(select_semantic_curated_direct_hit(
-            &[hit],
+            std::slice::from_ref(&hit),
             what_if_q,
             "standard",
             false,
             false,
             false,
+            Some(&store),
+        )
+        .is_none());
+
+        // Negation constraint ("不用布隆过滤器...") MUST also bypass both lexical & semantic direct-hits
+        let negation_q = "不用布隆过滤器怎么防 Redis 缓存穿透？";
+        assert!(select_lexical_curated_direct_hit(
+            &store,
+            Some(&pid),
+            negation_q,
+            "standard",
+            false,
+            false,
+            false,
+        )
+        .is_none());
+        assert!(select_semantic_curated_direct_hit(
+            std::slice::from_ref(&hit),
+            negation_q,
+            "standard",
+            false,
+            false,
+            false,
+            Some(&store),
+        )
+        .is_none());
+
+        // Coding request on a conceptual card without a code block MUST bypass direct-hit
+        assert!(select_semantic_curated_direct_hit(
+            std::slice::from_ref(&hit),
+            "手写一个 Redis 布隆过滤器防缓存穿透的 Python 代码",
+            "standard",
+            false,
+            false,
+            false,
+            Some(&store),
         )
         .is_none());
     }
@@ -2116,27 +2302,39 @@ mod tests {
         idx.stage_personal_card(&card_b).unwrap();
         idx.commit_staged().unwrap();
 
-        // Attach multi-vector anchor embeddings to curated card A and distinct vector to card B
+        // Attach multi-vector anchor embeddings (including a followup anchor!) to card A and distinct vector to card B
         let vec_a = normalize_unit_vec(&[0.98, 0.14, 0.0, 0.0]).unwrap();
+        let vec_a_followup = normalize_unit_vec(&[0.0, 0.0, 0.99, 0.10]).unwrap();
         let vec_b = normalize_unit_vec(&[0.20, 0.98, 0.0, 0.0]).unwrap();
         if let Some(doc_a) = idx.state.documents.get_mut("personal-c-mvcc") {
-            doc_a.chunks[0].anchor_embeddings = Some(vec![AnchorEmbedding {
-                kind: Some("paraphrase".to_string()),
-                text: Some("MySQL 快照读怎么做到读写不互相阻塞".to_string()),
-                weight: Some(1.0),
-                vector: Value::Null,
-                unpacked: Some(vec_a.clone()),
-                extra: Default::default(),
-            }]);
+            doc_a.chunks[0].anchor_embeddings = Some(vec![
+                AnchorEmbedding {
+                    kind: Some("alias".to_string()),
+                    text: Some("MySQL 快照读怎么做到读写不互相阻塞".to_string()),
+                    weight: Some(1.0),
+                    vector: Value::Null,
+                    unpacked: Some(vec_a.clone()),
+                    extra: Default::default(),
+                },
+                AnchorEmbedding {
+                    kind: Some("followup".to_string()),
+                    text: Some("RC 和 RR 隔离级别下 ReadView 的生成时机有什么区别？".to_string()),
+                    weight: Some(0.82),
+                    vector: Value::Null,
+                    unpacked: Some(vec_a_followup.clone()),
+                    extra: Default::default(),
+                },
+            ]);
         }
         if let Some(doc_b) = idx.state.documents.get_mut("personal-c-redolog") {
             doc_b.chunks[0].unpacked_embedding = Some(vec_b);
         }
 
-        // Paraphrased query with almost zero lexical overlap hits card A via multi-vector anchor!
+        // Paraphrased query with almost zero lexical overlap hits card A via multi-vector alias anchor!
         let q_vec = normalize_unit_vec(&[0.97, 0.18, 0.0, 0.0]).unwrap();
         let hits = idx.search_hybrid("读写并发不加锁是怎么看到历史快照的", Some(&q_vec), None, 5);
         assert_eq!(hits[0].document_id, "personal-c-mvcc");
+        assert!(!hits[0].follow_up_only_match);
 
         let selected = select_semantic_curated_direct_hit(
             &hits,
@@ -2145,16 +2343,71 @@ mod tests {
             false,
             false,
             false,
+            None,
         );
         let (card_id, spoken, follow_ups, _chunk_id) = selected.expect("expected semantic direct hit");
         assert_eq!(card_id, "c-mvcc");
         assert!(spoken.contains("ReadView"));
         assert_eq!(follow_ups.len(), 1);
 
+        // Query matching ONLY the followup anchor (weight 0.82, rawSim ~ 1.0 -> 0.82 >= 0.78)
+        // MUST NOT falsely parrot the parent card's main answer!
+        let fu_hits = idx.search_hybrid(
+            "RC 和 RR 隔离级别下 ReadView 的生成时机有什么区别",
+            Some(&vec_a_followup),
+            None,
+            5,
+        );
+        let mvcc_fu = fu_hits
+            .iter()
+            .find(|h| h.document_id == "personal-c-mvcc")
+            .expect("parent card should still be retrieved as context evidence");
+        assert!(mvcc_fu.follow_up_only_match);
+        assert!(select_semantic_curated_direct_hit(
+            &fu_hits,
+            "RC 和 RR 隔离级别下 ReadView 的生成时机有什么区别",
+            "quick",
+            false,
+            false,
+            false,
+            None,
+        )
+        .is_none());
+
+        // Even if a non-curated lexical hit outranks curated card A in RRF (hits[0] has no curated_answer
+        // and low semantic score), curated card A at hits[1] with strong direct_semantic_score MUST still hit!
+        let non_curated_top = SearchHit {
+            chunk_id: "notes-1:0".to_string(),
+            document_id: "notes-1".to_string(),
+            document_name: "notes.md".to_string(),
+            title: "杂记".to_string(),
+            content: "读写并发笔记".to_string(),
+            source_type: "text".to_string(),
+            score: 0.05,
+            semantic_score: Some(0.62),
+            direct_semantic_score: Some(0.62),
+            follow_up_only_match: false,
+            curated_answer: None,
+        };
+        let mut reordered = vec![non_curated_top];
+        reordered.extend(hits.clone());
+        let selected_rank2 = select_semantic_curated_direct_hit(
+            &reordered,
+            "读写并发不加锁是怎么看到历史快照的",
+            "quick",
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(selected_rank2.expect("rank-2 curated card should hit").0, "c-mvcc");
+
         // If #2 competing card is too close semantically (ambiguous), MUST NOT direct-hit
         let mut ambiguous_hits = hits.clone();
         ambiguous_hits[0].semantic_score = Some(0.81);
+        ambiguous_hits[0].direct_semantic_score = Some(0.81);
         ambiguous_hits[1].semantic_score = Some(0.79);
+        ambiguous_hits[1].direct_semantic_score = Some(0.79);
         assert!(select_semantic_curated_direct_hit(
             &ambiguous_hits,
             "数据库日志和并发快照机制",
@@ -2162,12 +2415,14 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .is_none());
 
         // Below 0.78 threshold MUST NOT direct-hit
         let mut low_hits = hits;
         low_hits[0].semantic_score = Some(0.74);
+        low_hits[0].direct_semantic_score = Some(0.74);
         assert!(select_semantic_curated_direct_hit(
             &low_hits,
             "读写并发不加锁是怎么看到历史快照的",
@@ -2175,8 +2430,34 @@ mod tests {
             false,
             false,
             false,
+            None,
         )
         .is_none());
+    }
+
+    #[test]
+    fn deep_dive_continuation_does_not_block_fresh_turn1_principle_questions() {
+        let q_turn1 = "InnoDB MVCC 的底层原理是什么？";
+        let traj1 = analyze_trajectory(q_turn1);
+        assert!(traj1.is_deep_dive, "contains 底层原理 keyword");
+        // Turn 1 (no history): MUST NOT be treated as a deep-dive continuation!
+        assert!(!is_deep_dive_continuation(q_turn1, &traj1, &[], false));
+
+        // Turn 2 switching to an unrelated topic (Redis -> InnoDB MVCC) MUST NOT be a continuation!
+        let history = vec![(
+            "Redis 缓存穿透怎么防？".to_string(),
+            "用布隆过滤器把不存在的 key 提前拦在内存外。".to_string(),
+        )];
+        assert!(!is_deep_dive_continuation(q_turn1, &traj1, &history, false));
+
+        // Turn 2 drilling deeper on Redis OR short anaphoric follow-up IS a continuation!
+        let q_same = "展开细说一下布隆过滤器的底层原理？";
+        let traj_same = analyze_trajectory(q_same);
+        assert!(is_deep_dive_continuation(q_same, &traj_same, &history, false));
+
+        let q_anaphoric = "能再细说一下底层细节吗？";
+        let traj_anaph = analyze_trajectory(q_anaphoric);
+        assert!(is_deep_dive_continuation(q_anaphoric, &traj_anaph, &history, false));
     }
 
     #[test]
@@ -2215,7 +2496,8 @@ mod tests {
     fn skips_speculative_draft_when_verified_card_or_hot_slot_already_ready() {
         let (_dir, store, pid) = make_test_store_with_card();
         let mut hot_cache = FollowUpHotCache::default();
-        let fq = "布隆过滤器误判率怎么控制？";
+        // Use the actual default follow-up chip containing "底层实现" (which sets traj.is_deep_dive = true!)
+        let fq = "底层实现机制和最容易踩的线上坑是什么？";
         hot_cache.set_slots(
             "msg-parent-9",
             vec![HotFollowUpSlot {
@@ -2238,18 +2520,21 @@ mod tests {
             &hot_cache,
             Some(&pid),
             Some("msg-parent-9"),
+            &[],
             q_card,
             "standard",
             &traj_card,
         ));
 
-        // Case 2: Hot follow-up slot ready -> skip speculative LLM call
+        // Case 2: Hot follow-up slot ready (even when question has deep-dive keywords!) -> skip speculative LLM call
         let traj_hot = analyze_trajectory(fq);
+        assert!(traj_hot.is_deep_dive);
         assert!(has_instant_local_hit_ready(
             &store,
             &hot_cache,
             Some(&pid),
             Some("msg-parent-9"),
+            &[],
             fq,
             "quick",
             &traj_hot,
@@ -2263,6 +2548,7 @@ mod tests {
             &hot_cache,
             Some(&pid),
             Some("msg-parent-9"),
+            &[],
             q_novel,
             "standard",
             &traj_novel,
@@ -2274,6 +2560,22 @@ mod tests {
         let session_cancel = CancellationToken::new();
         let stale_spec_cancel = session_cancel.child_token();
         let old_active_cancel = session_cancel.child_token();
+        let old_warmup_cancel = session_cancel.child_token();
+
+        let mut hot_cache = FollowUpHotCache::default();
+        hot_cache.set_slots(
+            "msg-redis-1",
+            vec![HotFollowUpSlot {
+                id: "hot-old".to_string(),
+                parent_message_id: "msg-redis-1".to_string(),
+                question: "相比替代方案有哪些工程取舍？".to_string(),
+                micro_hint: "相比替代方案有哪些工程取舍".to_string(),
+                answer_quick: "旧 Redis 追问".to_string(),
+                answer_standard: "旧 Redis 追问".to_string(),
+                answer_deep: String::new(),
+                terms: tokenize_query("相比替代方案有哪些工程取舍？").into_iter().collect(),
+            }],
+        );
 
         let mut session = RealtimeSessionInner {
             interview_id: "iv-1".to_string(),
@@ -2293,10 +2595,10 @@ mod tests {
             latest_interviewer_final: false,
             pending_interviewer_prefix: Some(("我看你简历里用了 Redis 缓存".to_string(), Instant::now())),
             last_answered_question: "Redis 缓存穿透怎么防？".to_string(),
-            last_auto_trigger_at: None,
-            last_assistant_message_id: None,
+            last_auto_trigger_at: Some(Instant::now()),
+            last_assistant_message_id: Some("msg-redis-1".to_string()),
             recent_turns: VecDeque::new(),
-            hot_cache: FollowUpHotCache::default(),
+            hot_cache,
             prereader: ScreenPreReaderState::default(),
             active_answer: Some(ActiveAnswerTask {
                 request_id: "req-redis-old".to_string(),
@@ -2313,7 +2615,7 @@ mod tests {
                 })),
                 notify: Arc::new(Notify::new()),
             }),
-            warmup_cancel: None,
+            warmup_cancel: Some(old_warmup_cancel.clone()),
             store_dirty: Arc::new(AtomicBool::new(false)),
             session_cancel: session_cancel.clone(),
             _audio_handle: None,
@@ -2328,9 +2630,16 @@ mod tests {
         assert_eq!(cancelled.as_deref(), Some("req-redis-old"));
         assert!(old_active_cancel.is_cancelled());
         assert!(stale_spec_cancel.is_cancelled());
+        assert!(old_warmup_cancel.is_cancelled());
         assert!(session.pending_interviewer_prefix.is_none());
         assert!(session.speculative.is_none());
         assert!(session.active_answer.is_none());
+        // Cooldown MUST reset and stale hot cache MUST clear on topic pivot!
+        assert!(session.last_auto_trigger_at.is_none());
+        assert!(session
+            .hot_cache
+            .match_slot("相比替代方案有哪些工程取舍？", Some("msg-redis-1"), "quick")
+            .is_none());
 
         // Now suppose an active answer has ALREADY started for this exact Kafka barge-in question:
         // arriving final ASR with the same barge-in text MUST NOT self-cancel!
