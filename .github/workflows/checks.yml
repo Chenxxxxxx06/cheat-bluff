@@ -11,6 +11,10 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
-      - run: npm test
+      - run: npm run build
+      - run: npm run test:frontend
       - run: npm run verify:public
+      - working-directory: src-tauri
+        run: cargo test --lib

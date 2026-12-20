@@ -1,7 +1,7 @@
 node_modules/
 dist/
-artifacts/
-.cache/
+src-tauri/target/
+src-tauri/gen/
 .local/
 .env*
 *.log
@@ -15,6 +15,5 @@ artifacts/
 **/protected-data-key.json
 **/knowledge-index.json
 **/cheater-desktop-v1.json
-resources/ocr-runtime/python/
-resources/ocr-runtime/model-cache/
-resources/ocr-runtime/venv/
+**/interview-budget.json
+**/Local State
